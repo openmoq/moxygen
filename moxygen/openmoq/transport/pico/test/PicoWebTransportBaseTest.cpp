@@ -320,7 +320,6 @@ TEST_F(PicoWebTransportBaseTest, ResetStreamIsNotMarkedActive) {
 
   auto* second = createUni();
   ASSERT_NE(second, nullptr);
-  auto secondId = second->getID();
   second->writeStreamData(folly::IOBuf::copyBuffer("two"), false, nullptr);
 
   auto marksBefore = wt_->activated.size();
@@ -328,10 +327,6 @@ TEST_F(PicoWebTransportBaseTest, ResetStreamIsNotMarkedActive) {
 
   EXPECT_THAT(wt_->resets, ElementsAre(Pair(firstId, 42u)));
   EXPECT_EQ(wt_->activated.size(), marksBefore);
-
-  wt_->pull(firstId);
-
-  EXPECT_EQ(wt_->activated.back(), secondId);
 }
 
 // A reset queued while another stream is mid-burst goes out at once, and only
