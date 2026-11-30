@@ -205,6 +205,31 @@ TEST_F(PicoWebTransportBaseTest, DrainedStreamHandsOffToTheNextOne) {
   EXPECT_EQ(wt_->activated.back(), secondId);
 }
 
+// A write through the transport marks the queue head, not the written stream.
+TEST_F(PicoWebTransportBaseTest, TransportWriteMarksOnlyTheQueueHead) {
+  auto* first = createUni();
+  ASSERT_NE(first, nullptr);
+  auto firstId = first->getID();
+  first->writeStreamData(folly::IOBuf::copyBuffer("one"), false, nullptr);
+
+  auto* second = createUni();
+  ASSERT_NE(second, nullptr);
+  auto secondId = second->getID();
+  ASSERT_TRUE(wt_->writeStreamData(
+                     secondId,
+                     folly::IOBuf::copyBuffer("two"),
+                     /*fin=*/false,
+                     /*deliveryCallback=*/nullptr,
+                     /*checkpoint=*/false)
+                  .hasValue());
+  ASSERT_THAT(wt_->activated, AllOf(Not(IsEmpty()), Each(firstId)));
+
+  wt_->pull(firstId);
+  wt_->pull(firstId);
+
+  EXPECT_EQ(wt_->activated.back(), secondId);
+}
+
 // A stream prioritized mid-burst must not leave egress stalled after the burst.
 TEST_F(PicoWebTransportBaseTest, PriorityChangeMidBurstDoesNotStallEgress) {
   auto* group0 = createUni();
@@ -232,6 +257,35 @@ TEST_F(PicoWebTransportBaseTest, PriorityChangeMidBurstDoesNotStallEgress) {
   group2->writeStreamData(folly::IOBuf::copyBuffer("group-2"), false, nullptr);
 
   EXPECT_THAT(wt_->activated, ElementsAre(group2Id));
+}
+
+// A higher-priority stream is marked while a lower-priority one is still
+// active; picoquic chooses between them. The lower one is marked again once
+// the higher one drains.
+TEST_F(
+    PicoWebTransportBaseTest,
+    HigherPriorityStreamIsMarkedWhileLowerOneIsActive) {
+  auto* low = createUni();
+  ASSERT_NE(low, nullptr);
+  auto lowId = low->getID();
+  low->setPriority(quic::HTTPPriorityQueue::Priority(6, false, 0));
+  low->writeStreamData(folly::IOBuf::copyBuffer("low"), false, nullptr);
+
+  auto* high = createUni();
+  ASSERT_NE(high, nullptr);
+  auto highId = high->getID();
+  high->setPriority(quic::HTTPPriorityQueue::Priority(1, false, 0));
+  high->writeStreamData(folly::IOBuf::copyBuffer("high"), false, nullptr);
+
+  ASSERT_THAT(
+      wt_->activated, AllOf(Not(IsEmpty()), Each(AnyOf(lowId, highId))));
+  EXPECT_EQ(wt_->activated.front(), lowId);
+  EXPECT_EQ(wt_->activated.back(), highId);
+
+  wt_->pull(highId);
+  wt_->pull(highId);
+
+  EXPECT_EQ(wt_->activated.back(), lowId);
 }
 
 // Resetting the active stream closes its handle, so picoquic's next pull for

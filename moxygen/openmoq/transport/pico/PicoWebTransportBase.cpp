@@ -181,13 +181,8 @@ PicoWebTransportBase::writeStreamData(
     return folly::makeUnexpected(ErrorCode::INVALID_STREAM_ID);
   }
 
-  auto result = handle->writeStreamData(
+  return handle->writeStreamData(
       std::move(data), fin, deliveryCallback, checkpoint);
-  if (result.hasValue()) {
-    WakeTimeGuard guard(cnx_, updateWakeTimeoutCallback_);
-    markStreamActiveImpl(id);
-  }
-  return result;
 }
 
 folly::Expected<folly::Unit, PicoWebTransportBase::ErrorCode>
