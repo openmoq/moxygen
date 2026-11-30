@@ -323,6 +323,7 @@ void PicoWebTransportBase::drainEgressEvents() {
     if (auto* resetStream =
             std::get_if<proxygen::detail::WtStreamManager::ResetStream>(
                 &event)) {
+      lastResetStreamId_ = resetStream->streamId;
       resetStreamImpl(resetStream->streamId, resetStream->err);
     } else if (
         auto* stopSending =
@@ -382,6 +383,11 @@ void PicoWebTransportBase::markNextWritableStreamActive() {
   }
   auto nextId = priorityQueue_.peekNextScheduledID();
   if (!nextId.isStreamID()) {
+    return;
+  }
+  // A stream being reset stays queued until its reset call returns, and
+  // picoquic refuses to mark it.
+  if (nextId.asStreamID() == lastResetStreamId_) {
     return;
   }
   XLOG(DBG5) << "marking writable stream " << nextId.asStreamID()
