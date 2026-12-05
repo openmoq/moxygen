@@ -6,10 +6,15 @@ name: pr cache cleanup
 # entries evicted. Delete them the moment the PR closes.
 #
 # Fork PRs get a read-only token here, so ci pr does not let them save caches.
+# GitHub does not run pull_request workflows for a conflicted PR; the nightly
+# sweep deletes caches that a PR closed in that state leaves behind.
 
 on:
   pull_request:
     types: [closed]
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
 
 permissions:
   actions: write
@@ -40,3 +45,33 @@ jobs:
             fi
           done < <(jq -r '.[] | "\(.id)\t\(.sizeInBytes)\t\(.key)"' caches.json)
           echo "==> freed $((FREED / 1048576)) MB from $REF"
+
+  sweep-closed-pr-caches:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Delete caches on closed PRs' refs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --limit 1000 --json id,key,ref,sizeInBytes > caches.json
+
+          FREED=0
+          for pr in $(jq -r '.[].ref | capture("^refs/pull/(?<n>[0-9]+)/merge$").n' caches.json | sort -un); do
+            state=$(gh pr view "$pr" --json state --jq .state)
+            if [ "$state" = "OPEN" ]; then
+              continue
+            fi
+            while IFS=$'\t' read -r id size key; do
+              echo "  PR #$pr ($state): deleting $key ($((size / 1048576)) MB)"
+              if gh cache delete "$id"; then
+                FREED=$((FREED + size))
+              fi
+            done < <(jq -r --arg ref "refs/pull/$pr/merge" \
+              '.[] | select(.ref == $ref) | "\(.id)\t\(.sizeInBytes)\t\(.key)"' caches.json)
+          done
+          echo "==> freed $((FREED / 1048576)) MB from closed PRs"
