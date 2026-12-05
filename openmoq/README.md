@@ -43,7 +43,9 @@ with upstream workflow files:
 - `omoq-dev-build.yml` (`dev build (manual)`) — Manual: snapshot-equivalent
   tarballs from any branch, as workflow artifacts.
 - `omoq-pr-cache-cleanup.yml` (`pr cache cleanup`) — Deletes a PR's caches
-  when it closes, and nightly sweeps caches left on any closed PR.
+  when it closes.
+- `omoq-pr-cache-sweep.yml` (`pr cache sweep`) — Nightly and manual: deletes
+  caches left on any closed PR.
 
 ## Scripts
 
