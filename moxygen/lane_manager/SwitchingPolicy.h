@@ -18,7 +18,18 @@ namespace moxygen::lane_manager {
 
 using Clock = std::chrono::steady_clock;
 
-enum class CurrentLaneState { Available, Unavailable };
+enum class CurrentLaneState { Available, Unavailable, Retired };
+
+constexpr bool requiresReplacement(CurrentLaneState state) {
+  switch (state) {
+    case CurrentLaneState::Available:
+      return false;
+    case CurrentLaneState::Unavailable:
+    case CurrentLaneState::Retired:
+      return true;
+  }
+  return false;
+}
 
 // Asks for a subscription set to move to another lane at the next group.
 struct SwitchPlan {
@@ -30,6 +41,17 @@ struct SwitchPlan {
   bool operator==(const SwitchPlan&) const = default;
 };
 
+enum class SwitchCancelReason {
+  None,
+  Deadline,
+  TargetUnavailable,
+  TargetEnded,
+  SourceGroupChanged,
+  TargetAhead,
+  IncompleteGroup,
+  ExplicitCancel,
+};
+
 struct SwitchOutcome {
   enum class Kind {
     Prepared,  // the plan is armed for the next group
@@ -37,12 +59,15 @@ struct SwitchOutcome {
     Cancelled, // the plan was dropped and the live lane stays
   };
 
+  using CancelReason = SwitchCancelReason;
+
   Kind kind{Kind::Prepared};
   std::string fromLane;
   std::string targetLane;
   // Where the switch takes effect; for Prepared, the group it was planned at.
   uint64_t group{0};
   Clock::time_point at{}; // on the same clock as select()'s `now`
+  CancelReason cancelReason{CancelReason::None};
 };
 
 // Chooses lanes for one subscription set (video or audio). Each set has its own
@@ -61,8 +86,9 @@ class SwitchingPolicy {
   // where that happened. A returned plan takes effect at the next group. `set`
   // holds the ready lanes that can be picked now. Unavailable means a known
   // physical-subscription failure while the live lane remains advertised.
-  // In that state, a nonempty set contains compatible replacements and the
-  // policy must return a plan for one of them.
+  // Retired means the live lane is no longer advertised. In either state,
+  // a nonempty set contains compatible advertised replacements and the policy
+  // must return a plan for one of them.
   virtual std::optional<SwitchPlan> select(
       const SwitchingSet& set,
       std::string_view liveLane,

@@ -10,6 +10,7 @@
 #include "moxygen/Publisher.h"
 #include "moxygen/events/MoQExecutor.h"
 #include "moxygen/lane_manager/SubscriptionRetryBackoff.h"
+#include "moxygen/stats/ManagedSubscriptionStats.h"
 
 #include <folly/CancellationToken.h>
 #include <folly/ExceptionWrapper.h>
@@ -40,7 +41,8 @@ class ManagedSubscription final
       std::shared_ptr<Publisher> upstream,
       SubscribeRequest request,
       std::shared_ptr<TrackConsumer> downstreamLaneConsumer,
-      MoQExecutor& executor);
+      MoQExecutor& executor,
+      std::shared_ptr<ManagedSubscriptionStatsCallback> stats = nullptr);
   ~ManagedSubscription() override;
 
   ManagedSubscription(const ManagedSubscription&) = delete;
@@ -57,6 +59,12 @@ class ManagedSubscription final
       Fetch fetch,
       std::shared_ptr<FetchConsumer> consumer);
   void unsubscribe();
+  // An active subscription keeps flowing when retries are disabled. Ended
+  // and stopped subscriptions cannot be re-enabled.
+  void setRetryEnabled(bool enabled);
+  // With draining enabled, the caller must unsubscribe after accepted
+  // subgroups finish.
+  void setDrainOnTrackEnd(bool enabled);
   void setReadyCallback(std::function<void()> callback);
 
   State state() const {
@@ -76,6 +84,10 @@ class ManagedSubscription final
       return std::nullopt;
     }
     return lastError_;
+  }
+
+  bool trackEnded() const {
+    return trackEnded_;
   }
 
   folly::Expected<folly::Unit, MoQPublishError> setTrackAlias(
@@ -122,6 +134,7 @@ class ManagedSubscription final
   std::shared_ptr<TrackConsumer> downstreamLaneConsumer_;
   std::function<void()> readyCallback_;
   MoQExecutor& executor_;
+  std::shared_ptr<ManagedSubscriptionStatsCallback> stats_;
   std::weak_ptr<MoQSession> requestSession_;
   std::shared_ptr<Publisher::SubscriptionHandle> subscription_;
   std::shared_ptr<folly::coro::SharedPromise<void>> stateChanged_;
@@ -134,6 +147,9 @@ class ManagedSubscription final
   uint64_t attemptNumber_{0};
   bool attemptInFlight_{false};
   bool wasActive_{false};
+  bool retryEnabled_{true};
+  bool trackEnded_{false};
+  bool drainOnTrackEnd_{false};
 };
 
 } // namespace moxygen::lane_manager

@@ -18,6 +18,7 @@
 #include <folly/coro/SharedPromise.h>
 #include <folly/coro/Timeout.h>
 #include <folly/coro/WithCancellation.h>
+#include <folly/io/IOBuf.h>
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
@@ -88,45 +89,94 @@ uint64_t size(const LaneInfo& lane) {
   return lane.sampleRate.value_or(0);
 }
 
-std::optional<SwitchingSet> makeSet(
+bool hasBitrate(const LaneInfo& lane) {
+  return lane.bitrateBps.has_value();
+}
+
+bool lessByBitrate(const LaneInfo& left, const LaneInfo& right) {
+  return *left.bitrateBps < *right.bitrateBps;
+}
+
+bool lessBySize(const LaneInfo& left, const LaneInfo& right) {
+  return size(left) < size(right);
+}
+
+bool equalInit(
+    const std::shared_ptr<const folly::IOBuf>& left,
+    const std::shared_ptr<const folly::IOBuf>& right) {
+  return (!left && !right) ||
+      (left && right && folly::IOBufEqualTo{}(*left, *right));
+}
+
+bool equalLane(const LaneInfo& left, const LaneInfo& right) {
+  return left.trackName == right.trackName && left.codec == right.codec &&
+      left.bitrateBps == right.bitrateBps &&
+      left.avgBitrateBps == right.avgBitrateBps && left.width == right.width &&
+      left.height == right.height && left.sampleRate == right.sampleRate &&
+      equalInit(left.init, right.init);
+}
+
+bool equalLanes(
+    const std::vector<LaneInfo>& left,
+    const std::vector<LaneInfo>& right) {
+  return left.size() == right.size() &&
+      std::equal(left.begin(), left.end(), right.begin(), equalLane);
+}
+
+bool equalSet(
+    const std::optional<SwitchingSet>& left,
+    const std::optional<SwitchingSet>& right) {
+  if (!left || !right) {
+    return left.has_value() == right.has_value();
+  }
+  return left->id == right->id &&
+      left->audioAllowanceBps == right->audioAllowanceBps &&
+      equalLanes(left->lanes, right->lanes);
+}
+
+} // namespace
+
+std::optional<SwitchingSet> CatalogReader::makeSet(
     const MediaCatalog& catalog,
-    std::string_view role) {
+    std::string_view role,
+    std::optional<CohortSelection>& selection) {
   std::optional<SwitchingSet> set;
-  std::optional<int32_t> altGroup;
   for (const auto& track : catalog.tracks) {
     // FBMS passthrough ("live-pst-*") is not a switchable lane.
     if (track.role != role || track.name.find("-pst-") != std::string::npos) {
       continue;
     }
+    if (!selection) {
+      selection.emplace(CohortSelection{track.altGroup, track.name});
+    }
+    if (selection->altGroup) {
+      if (track.altGroup != selection->altGroup) {
+        continue;
+      }
+    } else if (track.altGroup || track.name != selection->ungroupedTrack) {
+      continue;
+    }
     if (!set) {
       set.emplace();
-      set->id = track.altGroup.value_or(0);
-      altGroup = track.altGroup;
-    } else if (!altGroup || track.altGroup != altGroup) {
-      continue;
+      set->id = selection->altGroup.value_or(0);
     }
     set->lanes.push_back(makeLane(catalog, track));
   }
   if (!set) {
     return set;
   }
-  const bool byBitrate =
-      std::all_of(set->lanes.begin(), set->lanes.end(), [](const auto& lane) {
-        return lane.bitrateBps.has_value();
-      });
-  std::stable_sort(
-      set->lanes.begin(),
-      set->lanes.end(),
-      [byBitrate](const LaneInfo& left, const LaneInfo& right) {
-        return byBitrate ? *left.bitrateBps < *right.bitrateBps
-                         : size(left) < size(right);
-      });
+  const auto comparator =
+      std::all_of(set->lanes.begin(), set->lanes.end(), hasBitrate)
+      ? lessByBitrate
+      : lessBySize;
+  std::stable_sort(set->lanes.begin(), set->lanes.end(), comparator);
   return set;
 }
 
-} // namespace
-
 struct CatalogReader::Acquisition {
+  explicit Acquisition(std::shared_ptr<LaneManagerStatsCallback> stats)
+      : stats(std::move(stats)) {}
+
   bool needsCatalog() const {
     return !closed && !ready.isFulfilled();
   }
@@ -138,6 +188,7 @@ struct CatalogReader::Acquisition {
   }
 
   std::shared_ptr<ManagedSubscription> subscription;
+  std::shared_ptr<LaneManagerStatsCallback> stats;
   std::shared_ptr<Publisher::FetchHandle> fetch;
   std::optional<FetchError> error;
   folly::coro::SharedPromise<void> ready;
@@ -178,11 +229,12 @@ CatalogReader::CatalogReader(
     std::shared_ptr<Publisher> proxy,
     TrackNamespace broadcast,
     std::chrono::milliseconds firstCatalogWait,
-    Mode mode)
+    Mode mode,
+    std::shared_ptr<LaneManagerStatsCallback> stats)
     : proxy_(std::move(proxy)),
       track_{std::move(broadcast), std::string(kCatalogTrackName)},
       callback_(std::make_shared<Callback>(this)),
-      acquisition_(std::make_shared<Acquisition>()),
+      acquisition_(std::make_shared<Acquisition>(std::move(stats))),
       firstCatalogWait_(firstCatalogWait),
       mode_(mode) {}
 
@@ -190,7 +242,9 @@ CatalogReader::~CatalogReader() {
   close();
 }
 
-folly::coro::Task<bool> CatalogReader::subscribe(RequestID requestID) {
+folly::coro::Task<bool> CatalogReader::subscribe(
+    RequestID requestID,
+    TrackRequestParameters params) {
   auto acquisition = acquisition_;
   const auto wait = firstCatalogWait_;
   if (acquisition->closed) {
@@ -199,29 +253,28 @@ folly::coro::Task<bool> CatalogReader::subscribe(RequestID requestID) {
   if (!acquisition->opened) {
     acquisition->opened = true;
     if (mode_ == Mode::ImmutableSnapshot) {
+      Fetch fetch(
+          requestID, track_, AbsoluteLocation{0, 0}, AbsoluteLocation{0, 1});
+      for (const auto& param : params) {
+        (void)fetch.params.insertParam(param);
+      }
       folly::coro::co_withExecutor(
           co_await folly::coro::co_current_executor,
           folly::coro::co_withCancellation(
               acquisition->cancelled.getToken(),
-              fetchSnapshot(
-                  proxy_,
-                  acquisition,
-                  callback_,
-                  Fetch(
-                      requestID,
-                      track_,
-                      AbsoluteLocation{0, 0},
-                      AbsoluteLocation{0, 1}))))
+              fetchSnapshot(proxy_, acquisition, callback_, std::move(fetch))))
           .start();
     } else {
-      startSubscription(requestID);
+      startSubscription(requestID, params);
     }
   }
   co_await folly::coro::timeout(acquisition->ready.getFuture(), wait);
   co_return !acquisition->closed;
 }
 
-void CatalogReader::startSubscription(RequestID requestID) {
+void CatalogReader::startSubscription(
+    RequestID requestID,
+    const TrackRequestParameters& params) {
   auto acquisition = acquisition_;
   auto& executor = *MoQSession::getRequestContext().executor;
   auto request = SubscribeRequest::make(
@@ -231,11 +284,17 @@ void CatalogReader::startSubscription(RequestID requestID) {
       /*forward=*/true,
       LocationFilter::nextObject());
   request.requestID = requestID;
+  for (const auto& param : params) {
+    (void)request.params.insertParam(param);
+  }
   acquisition->subscription = std::make_shared<ManagedSubscription>(
       proxy_,
       std::move(request),
       std::make_shared<ObjectReceiver>(ObjectReceiver::SUBSCRIBE, callback_),
-      executor);
+      executor,
+      acquisition->stats
+          ? acquisition->stats->getCatalogSubscriptionStatsCallback()
+          : nullptr);
   folly::coro::co_withExecutor(
       &executor,
       folly::coro::co_withCancellation(
@@ -251,65 +310,73 @@ folly::coro::Task<void> CatalogReader::fetchInitialCatalog(
   std::chrono::milliseconds retryWindow{0};
   const auto token = acquisition->cancelled.getToken();
   while (acquisition->needsCatalog()) {
+    if (acquisition->stats) {
+      acquisition->stats->onCatalogFetchAttempt();
+    }
     auto fetched = co_await folly::coro::co_awaitTry(
         folly::coro::timeoutNoDiscard(
-            acquisition->subscription->subscribeWithJoiningFetch(
-                requestID,
-                std::make_shared<ObjectReceiver>(
-                    ObjectReceiver::FETCH, callback),
-                FetchType::RELATIVE_JOINING),
+            fetchInitialCatalogAttempt(acquisition, callback, requestID),
             kCatalogFetchTimeout));
-    std::optional<std::chrono::milliseconds> retryInterval;
-    if (fetched.hasValue() && fetched->hasValue()) {
-      auto handle = std::move(fetched->value());
-      if (acquisition->closed) {
-        handle->fetchCancel();
-        co_return;
-      }
-      acquisition->fetch = std::move(handle);
-      auto ready = co_await folly::coro::co_awaitTry(
-          folly::coro::timeout(
-              acquisition->ready.getFuture(), kCatalogFetchTimeout));
-      if (!acquisition->needsCatalog()) {
-        co_return;
-      }
-      acquisition->cancelFetch();
-      if (!ready.hasException<folly::FutureTimeout>()) {
-        co_return;
-      }
-    } else {
-      if (!acquisition->needsCatalog() || token.isCancellationRequested()) {
-        co_return;
-      }
-      if (fetched.hasValue()) {
-        const auto& error = fetched->error();
-        if (!retryableCatalogFetch(error)) {
-          XLOG(WARN) << "[lane_manager] catalog joining FETCH rejected; "
-                        "waiting for live catalog: "
-                     << error.reasonPhrase;
-          co_return;
-        }
-        XLOG(WARN) << "[lane_manager] catalog joining FETCH failed: "
-                   << error.reasonPhrase;
-        retryInterval = error.retryInterval;
-      } else {
-        XLOG(WARN) << "[lane_manager] catalog joining FETCH exception: "
-                   << fetched.exception().what();
-      }
-    }
     if (!acquisition->needsCatalog() || token.isCancellationRequested()) {
       co_return;
+    }
+    acquisition->cancelFetch();
+    if (acquisition->stats) {
+      acquisition->stats->onCatalogFetchError();
+    }
+    std::optional<std::chrono::milliseconds> retryInterval;
+    if (fetched.hasValue() && fetched->hasError()) {
+      const auto& error = fetched->error();
+      if (!retryableCatalogFetch(error)) {
+        XLOG(WARN) << "[lane_manager] catalog joining FETCH rejected; "
+                      "waiting for live catalog: "
+                   << error.reasonPhrase;
+        co_return;
+      }
+      XLOG(WARN) << "[lane_manager] catalog joining FETCH failed: "
+                 << error.reasonPhrase;
+      retryInterval = error.retryInterval;
+    } else if (fetched.hasException()) {
+      XLOG(WARN) << "[lane_manager] catalog joining FETCH exception: "
+                 << fetched.exception().what();
     }
     const auto delay =
         detail::nextSubscriptionRetryDelay(retryWindow, retryInterval);
     XLOG(DBG1) << "[lane_manager] catalog joining FETCH retryDelayMs="
                << delay.count();
+    if (acquisition->stats) {
+      acquisition->stats->onCatalogFetchRetry();
+    }
     auto waited = co_await folly::coro::co_awaitTry(
         detail::waitForSubscriptionRetry(delay));
     if (waited.hasException()) {
       co_return;
     }
   }
+}
+
+folly::coro::Task<folly::Expected<folly::Unit, FetchError>>
+CatalogReader::fetchInitialCatalogAttempt(
+    std::shared_ptr<Acquisition> acquisition,
+    std::shared_ptr<Callback> callback,
+    RequestID requestID) {
+  auto fetched = co_await acquisition->subscription->subscribeWithJoiningFetch(
+      requestID,
+      std::make_shared<ObjectReceiver>(ObjectReceiver::FETCH, callback),
+      FetchType::RELATIVE_JOINING);
+  if (fetched.hasError()) {
+    co_return folly::makeUnexpected(std::move(fetched.error()));
+  }
+  const auto& token = co_await folly::coro::co_current_cancellation_token;
+  if (acquisition->closed || token.isCancellationRequested()) {
+    fetched.value()->fetchCancel();
+    co_return folly::makeUnexpected(
+        FetchError{
+            requestID, FetchErrorCode::CANCELLED, "catalog fetch stopped"});
+  }
+  acquisition->fetch = std::move(fetched.value());
+  co_await acquisition->ready.getFuture();
+  co_return folly::unit;
 }
 
 folly::coro::Task<void> CatalogReader::fetchSnapshot(
@@ -324,6 +391,9 @@ folly::coro::Task<void> CatalogReader::fetchSnapshot(
           acquisition->cancelled.getToken(),
           waitForSnapshot(acquisition, callback, requestID)))
       .start();
+  if (acquisition->stats) {
+    acquisition->stats->onCatalogFetchAttempt();
+  }
   auto fetched = co_await folly::coro::co_awaitTry(proxy->fetch(
       std::move(fetch),
       std::make_shared<ObjectReceiver>(ObjectReceiver::FETCH, callback)));
@@ -387,6 +457,9 @@ void CatalogReader::fail(FetchError error) {
   if (!acquisition_->needsCatalog()) {
     return;
   }
+  if (acquisition_->stats) {
+    acquisition_->stats->onCatalogFetchError();
+  }
   acquisition_->error = std::move(error);
   close();
 }
@@ -441,6 +514,32 @@ const SwitchingSet* CatalogReader::switchingSet(Role role) const {
   return set ? &*set : nullptr;
 }
 
+void CatalogReader::reselectMissingCohort(Role role) {
+  if (switchingSet(role) || !latestCatalog_) {
+    return;
+  }
+  std::optional<CohortSelection> selection;
+  auto replacement = makeSet(
+      *latestCatalog_, role == Role::Video ? "video" : "audio", selection);
+  if (!replacement) {
+    return;
+  }
+  auto onUpdate = onUpdate_;
+  if (role == Role::Video) {
+    videoCohort_ = std::move(selection);
+    video_ = std::move(replacement);
+  } else {
+    audioCohort_ = std::move(selection);
+    audio_ = std::move(replacement);
+  }
+  if (video_ && audio_) {
+    video_->audioAllowanceBps = audio_->lanes.front().bitrateBps;
+  }
+  if (onUpdate) {
+    onUpdate();
+  }
+}
+
 void CatalogReader::onCatalog(AbsoluteLocation location, Payload payload) {
   auto acquisition = acquisition_;
   if (!payload ||
@@ -452,16 +551,23 @@ void CatalogReader::onCatalog(AbsoluteLocation location, Payload payload) {
     return;
   }
   auto onUpdate = onUpdate_;
-  latestCatalogLocation_ = location;
-  video_ = makeSet(*catalog, "video");
-  audio_ = makeSet(*catalog, "audio");
-  if (video_ && audio_) {
-    video_->audioAllowanceBps = audio_->lanes.front().bitrateBps;
+  auto video = makeSet(*catalog, "video", videoCohort_);
+  auto audio = makeSet(*catalog, "audio", audioCohort_);
+  if (video && audio) {
+    video->audioAllowanceBps = audio->lanes.front().bitrateBps;
   }
+  const bool changed = !equalSet(video_, video) || !equalSet(audio_, audio);
+  latestCatalog_ = std::make_shared<const MediaCatalog>(std::move(*catalog));
+  latestCatalogLocation_ = location;
+  video_ = std::move(video);
+  audio_ = std::move(audio);
   if (!acquisition->ready.isFulfilled()) {
+    if (acquisition->stats) {
+      acquisition->stats->onCatalogReady();
+    }
     acquisition->ready.setValue();
   }
-  if (onUpdate) {
+  if (changed && onUpdate) {
     onUpdate();
   }
 }

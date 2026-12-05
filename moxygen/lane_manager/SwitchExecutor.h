@@ -46,14 +46,24 @@ class SwitchExecutor {
   // another codec family, or the wait is negative.
   bool plan(const SwitchingSet& set, const SwitchPlan& plan, uint64_t group);
 
-  // A group older than the newest one sent is dropped, whatever its lane.
-  Action onGroup(std::string_view lane, uint64_t group, Clock::time_point now);
+  // A group older than the newest one sent before this call is dropped.
+  // `groupAvailable` is false if earlier subgroups may have been discarded.
+  Action onGroup(
+      std::string_view lane,
+      uint64_t group,
+      Clock::time_point now,
+      bool groupAvailable = true);
 
   // The deadline passed; the held group is to be sent.
   void onDeadline(Clock::time_point now);
 
   // Drops the pending switch, if any; a held group is to be sent.
-  void cancel(Clock::time_point now);
+  void cancel(
+      Clock::time_point now,
+      SwitchOutcome::CancelReason reason =
+          SwitchOutcome::CancelReason::ExplicitCancel);
+
+  std::optional<SwitchOutcome> pendingCancellation(Clock::time_point now) const;
 
   // Cancels a pending switch when its target becomes unavailable.
   void onLaneUnavailable(std::string_view lane, Clock::time_point now);
@@ -71,7 +81,10 @@ class SwitchExecutor {
     Clock::time_point deadline;
   };
 
-  void expire(Clock::time_point now);
+  void expire(
+      Clock::time_point now,
+      SwitchOutcome::CancelReason reason =
+          SwitchOutcome::CancelReason::Deadline);
   Action forward(uint64_t group);
 
   std::string live_;

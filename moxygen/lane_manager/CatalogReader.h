@@ -8,13 +8,21 @@
 
 #include "moxygen/Publisher.h"
 #include "moxygen/lane_manager/SwitchingSet.h"
+#include "moxygen/stats/LaneManagerStats.h"
 
 #include <folly/coro/Task.h>
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+
+namespace moxygen {
+struct MediaCatalog;
+}
 
 namespace moxygen::lane_manager {
 
@@ -29,7 +37,8 @@ class CatalogReader {
       std::shared_ptr<Publisher> proxy,
       TrackNamespace broadcast,
       std::chrono::milliseconds firstCatalogWait = std::chrono::seconds(5),
-      Mode mode = Mode::Live);
+      Mode mode = Mode::Live,
+      std::shared_ptr<LaneManagerStatsCallback> stats = nullptr);
   ~CatalogReader();
 
   CatalogReader(const CatalogReader&) = delete;
@@ -40,7 +49,10 @@ class CatalogReader {
   // Every call completes once the first catalog is read, or with false when
   // acquisition fails, the request ends, or the reader is closed. Throws
   // folly::FutureTimeout if no catalog arrives within `firstCatalogWait`.
-  folly::coro::Task<bool> subscribe(RequestID requestID);
+  folly::coro::Task<bool> subscribe(
+      RequestID requestID,
+      TrackRequestParameters params = TrackRequestParameters{
+          FrameType::SUBSCRIBE});
   // The acquisition's terminal FETCH error, shared by all callers.
   std::optional<FetchError> error() const;
   void close();
@@ -54,12 +66,30 @@ class CatalogReader {
   // The role's lanes that share its first track's altGroup.
   const SwitchingSet* switchingSet(Role role) const;
 
+  // Requires no established subscription or forwarded data for `role`.
+  void reselectMissingCohort(Role role);
+
  private:
   struct Acquisition;
   class Callback;
+  struct CohortSelection {
+    std::optional<int32_t> altGroup;
+    std::string ungroupedTrack;
+  };
 
-  void startSubscription(RequestID requestID);
+  static std::optional<SwitchingSet> makeSet(
+      const MediaCatalog& catalog,
+      std::string_view role,
+      std::optional<CohortSelection>& selection);
+  void startSubscription(
+      RequestID requestID,
+      const TrackRequestParameters& params);
   static folly::coro::Task<void> fetchInitialCatalog(
+      std::shared_ptr<Acquisition> acquisition,
+      std::shared_ptr<Callback> callback,
+      RequestID requestID);
+  static folly::coro::Task<folly::Expected<folly::Unit, FetchError>>
+  fetchInitialCatalogAttempt(
       std::shared_ptr<Acquisition> acquisition,
       std::shared_ptr<Callback> callback,
       RequestID requestID);
@@ -80,6 +110,9 @@ class CatalogReader {
   FullTrackName track_;
   std::shared_ptr<Callback> callback_;
   std::shared_ptr<Acquisition> acquisition_;
+  std::shared_ptr<const MediaCatalog> latestCatalog_;
+  std::optional<CohortSelection> videoCohort_;
+  std::optional<CohortSelection> audioCohort_;
   std::optional<SwitchingSet> video_;
   std::optional<SwitchingSet> audio_;
   std::chrono::milliseconds firstCatalogWait_;
