@@ -14,7 +14,6 @@
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <deque>
 #include <functional>
-#include <limits>
 #include <memory>
 
 // Forward declaration - avoids including picoquic.h
@@ -306,10 +305,6 @@ class PicoWebTransportBase : public proxygen::WebTransport {
 
   EgressCallback egressCallback_;
   IngressCallback ingressCallback_;
-
-  // Last stream reset by drainEgressEvents; ids are never reused, so it needs
-  // no clearing.
-  uint64_t lastResetStreamId_{std::numeric_limits<uint64_t>::max()};
 };
 
 } // namespace moxygen

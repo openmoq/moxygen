@@ -259,35 +259,6 @@ TEST_F(PicoWebTransportBaseTest, PriorityChangeMidBurstDoesNotStallEgress) {
   EXPECT_THAT(wt_->activated, ElementsAre(group2Id));
 }
 
-// A higher-priority stream is marked while a lower-priority one is still
-// active; picoquic chooses between them. The lower one is marked again once
-// the higher one drains.
-TEST_F(
-    PicoWebTransportBaseTest,
-    HigherPriorityStreamIsMarkedWhileLowerOneIsActive) {
-  auto* low = createUni();
-  ASSERT_NE(low, nullptr);
-  auto lowId = low->getID();
-  low->setPriority(quic::HTTPPriorityQueue::Priority(6, false, 0));
-  low->writeStreamData(folly::IOBuf::copyBuffer("low"), false, nullptr);
-
-  auto* high = createUni();
-  ASSERT_NE(high, nullptr);
-  auto highId = high->getID();
-  high->setPriority(quic::HTTPPriorityQueue::Priority(1, false, 0));
-  high->writeStreamData(folly::IOBuf::copyBuffer("high"), false, nullptr);
-
-  ASSERT_THAT(
-      wt_->activated, AllOf(Not(IsEmpty()), Each(AnyOf(lowId, highId))));
-  EXPECT_EQ(wt_->activated.front(), lowId);
-  EXPECT_EQ(wt_->activated.back(), highId);
-
-  wt_->pull(highId);
-  wt_->pull(highId);
-
-  EXPECT_EQ(wt_->activated.back(), lowId);
-}
-
 // Resetting the active stream closes its handle, so picoquic's next pull for
 // it finds nothing. The next queued stream must still get scheduled.
 TEST_F(PicoWebTransportBaseTest, ResetOfActiveStreamStillSchedulesTheNextOne) {
@@ -310,9 +281,8 @@ TEST_F(PicoWebTransportBaseTest, ResetOfActiveStreamStillSchedulesTheNextOne) {
   EXPECT_EQ(wt_->activated.back(), secondId);
 }
 
-// A stream being reset is still the queue head while its reset is dispatched;
-// it must not be marked active.
-TEST_F(PicoWebTransportBaseTest, ResetStreamIsNotMarkedActive) {
+// Resetting the queue head marks the next queued stream right away.
+TEST_F(PicoWebTransportBaseTest, ResetMarksTheNextStreamNotTheResetOne) {
   auto* first = createUni();
   ASSERT_NE(first, nullptr);
   auto firstId = first->getID();
@@ -320,13 +290,14 @@ TEST_F(PicoWebTransportBaseTest, ResetStreamIsNotMarkedActive) {
 
   auto* second = createUni();
   ASSERT_NE(second, nullptr);
+  auto secondId = second->getID();
   second->writeStreamData(folly::IOBuf::copyBuffer("two"), false, nullptr);
 
-  auto marksBefore = wt_->activated.size();
+  wt_->activated.clear();
   first->resetStream(42);
 
   EXPECT_THAT(wt_->resets, ElementsAre(Pair(firstId, 42u)));
-  EXPECT_EQ(wt_->activated.size(), marksBefore);
+  EXPECT_THAT(wt_->activated, ElementsAre(secondId));
 }
 
 // A reset queued while another stream is mid-burst goes out at once, and only

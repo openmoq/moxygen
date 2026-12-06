@@ -297,10 +297,6 @@ change, or control event such as reset, stop-sending, or close), and again when
 a stream's burst ends so the next stream starts. Re-marking an already-active
 stream is a no-op in picoquic. A stream that takes the head mid-burst is marked
 right away, so more than one stream can be active with picoquic at once.
-Picoquic then picks among them by its own stream priority, which pico does not
-set per stream: servers use `PicoTransportConfig::defaultStreamPriority` (2,
-round robin) and clients use picoquic's default (9, lowest stream id first).
-MoQ priority only decides which stream is marked next.
 
 ### Datagram Writes
 
