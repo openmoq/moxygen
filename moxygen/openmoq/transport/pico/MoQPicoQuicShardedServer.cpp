@@ -242,6 +242,17 @@ void MoQPicoQuicShardedServer::start(
              << " shard(s)" << (sharded ? " (SO_REUSEPORT)" : "");
 }
 
+void MoQPicoQuicShardedServer::rejectNewConnections(bool reject) {
+  for (auto& shard : shards_) {
+    shard.evb->runInEventBaseThread(
+        [weakServer = std::weak_ptr<ShardServer>(shard.server), reject] {
+          if (auto server = weakServer.lock()) {
+            server->rejectNewConnections(reject);
+          }
+        });
+  }
+}
+
 void MoQPicoQuicShardedServer::stop() {
   XCHECK(!isInWorkerPool())
       << "MoQPicoQuicShardedServer::stop must not be called from a shard's "

@@ -24,6 +24,8 @@
 #include <moxygen/MoQServer.h>
 #include <moxygen/util/InsecureVerifierDangerousDoNotUseInProduction.h>
 
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -33,6 +35,7 @@ namespace moxygen::test {
 namespace {
 
 const std::string kEndpoint = "/test";
+const std::vector<std::string> kH3Alpn{"h3"};
 
 class H3ConnectCallback : public proxygen::HQConnector::Callback {
  public:
@@ -119,12 +122,17 @@ class OpenMOQServerTest : public ::testing::Test {
   uint16_t connectStatus(
       const std::vector<std::string>& wtProtocols,
       const std::string& path = kEndpoint) {
-    return folly::coro::blockingWait(folly::coro::co_withExecutor(
-        clientEvbThread_.getEventBase(),
-        folly::coro::timeout(sendConnect(wtProtocols, path), 10s)));
+    return runOnClient(connectAndSend(wtProtocols, path));
   }
 
- private:
+  // Runs task on the client's event base and waits for it.
+  template <typename T>
+  T runOnClient(folly::coro::Task<T> task) {
+    return folly::coro::blockingWait(folly::coro::co_withExecutor(
+        clientEvbThread_.getEventBase(),
+        folly::coro::timeout(std::move(task), 10s)));
+  }
+
   void startServer(std::optional<std::string> extraEndpoint = std::nullopt) {
     server_ = std::make_shared<NoMoqtProtocolServer>();
     if (extraEndpoint) {
@@ -139,9 +147,8 @@ class OpenMOQServerTest : public ::testing::Test {
     serverPort_ = bound.getPort();
   }
 
-  folly::coro::Task<uint16_t> sendConnect(
-      std::vector<std::string> wtProtocols,
-      std::string path) {
+  folly::coro::Task<proxygen::HQUpstreamSession*> openConnection(
+      std::vector<std::string> alpns) {
     H3ConnectCallback callback;
     proxygen::HQConnector connector(&callback, 5s);
     connector.setSupportedQuicVersions({quic::QuicVersion::QUIC_V1});
@@ -151,7 +158,7 @@ class OpenMOQServerTest : public ::testing::Test {
          {proxygen::SettingsId::_HQ_DATAGRAM_RFC, 1},
          {proxygen::SettingsId::ENABLE_WEBTRANSPORT, 1}});
     auto fizzContext = std::make_shared<fizz::client::FizzClientContext>();
-    fizzContext->setSupportedAlpns({"h3"});
+    fizzContext->setSupportedAlpns(std::move(alpns));
     connector.connect(
         clientEvbThread_.getEventBase(),
         folly::none,
@@ -161,7 +168,14 @@ class OpenMOQServerTest : public ::testing::Test {
         5s,
         folly::emptySocketOptionMap,
         std::string("localhost"));
-    auto* session = co_await callback.session();
+    co_return co_await callback.session();
+  }
+
+  // Sends a WebTransport CONNECT, returns the status and drops the connection.
+  folly::coro::Task<uint16_t> sendConnect(
+      proxygen::HQUpstreamSession* session,
+      std::vector<std::string> wtProtocols,
+      std::string path) {
     ConnectResponseHandler handler;
     SCOPE_EXIT {
       session->dropConnection();
@@ -187,6 +201,14 @@ class OpenMOQServerTest : public ::testing::Test {
     }
     txn->sendHeaders(req);
     co_return co_await handler.status();
+  }
+
+  folly::coro::Task<uint16_t> connectAndSend(
+      std::vector<std::string> wtProtocols,
+      std::string path) {
+    auto* session = co_await openConnection(kH3Alpn);
+    co_return co_await sendConnect(
+        session, std::move(wtProtocols), std::move(path));
   }
 
   std::shared_ptr<NoMoqtProtocolServer> server_;
@@ -215,6 +237,43 @@ TEST_F(OpenMOQServerTest, AnyEndpointAcceptsEveryPath) {
   restartWithEndpoint(std::string(MoQServerBase::kAnyEndpoint));
   EXPECT_EQ(connectStatus({"moqt-16"}, "/unregistered/sub"), 400);
   EXPECT_EQ(connectStatus({"moqt-16"}, kEndpoint), 400);
+}
+
+TEST_F(OpenMOQServerTest, RejectNewConnectionsKeepsExistingConnections) {
+  auto* existing = runOnClient(openConnection(kH3Alpn));
+
+  server_->rejectNewConnections([](const auto&) { return true; });
+  try {
+    auto* refused = runOnClient(openConnection(kH3Alpn));
+    clientEvbThread_.getEventBase()->runInEventBaseThreadAndWait(
+        [&] { refused->dropConnection(); });
+    ADD_FAILURE() << "connected while the server rejects new connections";
+  } catch (const std::exception& ex) {
+    EXPECT_EQ(
+        std::string(ex.what()),
+        quic::toString(
+            quic::QuicErrorCode(quic::TransportErrorCode::SERVER_BUSY)));
+  }
+  // A 400 is this server's answer to any CONNECT.
+  EXPECT_EQ(runOnClient(sendConnect(existing, {"moqt-16"}, kEndpoint)), 400);
+
+  server_->rejectNewConnections([](const auto&) { return false; });
+  EXPECT_EQ(connectStatus({"moqt-16"}), 400);
+}
+
+// The ClientHello spans two Initials, and the server starts rejecting after the
+// first one.
+TEST_F(OpenMOQServerTest, RejectNewConnectionsKeepsConnectionInHandshake) {
+  auto alpns = kH3Alpn;
+  for (char c = 'a'; c < 'i'; ++c) {
+    alpns.emplace_back(200, c);
+  }
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  server_->rejectNewConnections(
+      [calls](const auto&) { return calls->fetch_add(1) > 0; });
+  auto* session = runOnClient(openConnection(std::move(alpns)));
+  EXPECT_EQ(runOnClient(sendConnect(session, {"moqt-16"}, kEndpoint)), 400);
+  EXPECT_EQ(calls->load(), 1);
 }
 
 } // namespace moxygen::test

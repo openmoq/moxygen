@@ -27,6 +27,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <quic/QuicException.h>
 
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -385,6 +386,85 @@ TEST(MoQPicoQuicShardedServerTest, SessionExecutorOutlivesStop) {
   sessionExecutor->add([ran] { ran->post(); });
   EXPECT_TRUE(ran->try_wait_for(std::chrono::seconds(5)));
   server.reset();
+}
+
+TEST(MoQPicoQuicShardedServerTest, RejectNewConnectionsKeepsExistingSessions) {
+  auto certs = makeSelfSignedCert();
+  auto port = pickFreeUdpPort();
+  folly::ScopedEventBaseThread shard0("shard0");
+  folly::ScopedEventBaseThread shard1("shard1");
+  folly::ScopedEventBaseThread clientThread("clients");
+  auto* clientEvb = clientThread.getEventBase();
+
+  auto server =
+      std::make_shared<TestShardedServer>(certs->cert, certs->key, kEndpoint);
+  server->start(
+      folly::SocketAddress("::", port),
+      {shard0.getEventBase(), shard1.getEventBase()});
+  auto setReject = [&](bool reject) {
+    server->rejectNewConnections(reject);
+    shard0.getEventBase()->runInEventBaseThreadAndWait([] {});
+    shard1.getEventBase()->runInEventBaseThreadAndWait([] {});
+  };
+
+  const quic::TransportSettings transportSettings;
+  const auto alpns = getMoqtProtocols("16", /*useStandard=*/true);
+  std::vector<std::unique_ptr<MoQClient>> clients;
+  auto connect = [&] {
+    folly::SemiFuture<folly::Unit> setup = folly::makeSemiFuture();
+    clientEvb->runInEventBaseThreadAndWait([&] {
+      clients.push_back(
+          std::make_unique<MoQClient>(
+              std::make_shared<MoQFollyExecutorImpl>(clientEvb),
+              proxygen::URL(
+                  fmt::format("moqt://localhost:{}{}", port, kEndpoint)),
+              std::make_shared<
+                  InsecureVerifierDangerousDoNotUseInProduction>()));
+      setup = folly::coro::co_withExecutor(
+                  clientEvb,
+                  clients.back()->setupMoQSession(
+                      std::chrono::seconds(10),
+                      std::chrono::seconds(3),
+                      nullptr,
+                      nullptr,
+                      transportSettings,
+                      alpns))
+                  .start();
+    });
+    return std::move(setup).getTry();
+  };
+  auto answersSubscribe = [&](MoQClient& client) {
+    return folly::coro::blockingWait(
+        folly::coro::co_withExecutor(
+            clientEvb, serverAnswersSubscribe(client.moqSession_)));
+  };
+
+  auto existing = connect();
+  EXPECT_TRUE(existing.hasValue()) << existing.exception().what();
+
+  // Enough source ports to reach both shards.
+  setReject(true);
+  for (int i = 0; i < 8; ++i) {
+    auto refused = connect();
+    auto* error = refused.tryGetExceptionObject<quic::QuicTransportException>();
+    EXPECT_TRUE(
+        error && error->errorCode() == quic::TransportErrorCode::SERVER_BUSY)
+        << (refused.hasException() ? refused.exception().what().toStdString()
+                                   : "connected");
+  }
+  if (existing.hasValue()) {
+    EXPECT_TRUE(answersSubscribe(*clients.front()));
+  }
+
+  setReject(false);
+  auto accepted = connect();
+  EXPECT_TRUE(accepted.hasValue()) << accepted.exception().what();
+  if (accepted.hasValue()) {
+    EXPECT_TRUE(answersSubscribe(*clients.back()));
+  }
+
+  clientEvb->runInEventBaseThreadAndWait([&] { clients.clear(); });
+  server->stop();
 }
 
 // Sets up a MoQ session over a WebTransport CONNECT to `path`, then runs `check`.

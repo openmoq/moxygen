@@ -226,6 +226,8 @@ independent `MoQPicoQuicEventBaseServer` per EventBase, each with its own
   aborts on a cross-thread access.
 - `setPicoQuicStatsCallbackFactory()` builds one stats callback per shard, on
   that shard's EventBase.
+- `rejectNewConnections(true)` makes every shard close new connections with
+  `CONNECTION_REFUSED`. Established connections keep running.
 - `stop()` drains every shard on its own EventBase thread and blocks until the
   last session is gone. Call it from outside the shard threads.
 
