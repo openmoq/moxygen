@@ -608,6 +608,9 @@ if(BUILD_PICOQUIC)
     set(_SAVED_BUILD_TESTING ${BUILD_TESTING})
     set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
     set(PICOQUIC_FETCH_PTLS ON CACHE BOOL "Build picotls from source" FORCE)
+    # picoquic caches its picotls pin, so a build dir would keep the first one
+    # it saw. Drop it so each configure takes the pin of the current picoquic.
+    unset(PICOQUIC_FETCH_PTLS_TAG CACHE)
     if(MOXYGEN_SANITIZER OR CMAKE_BUILD_TYPE STREQUAL "Debug")
         # Sharded servers rely on each picoquic_quic_t being touched only by
         # its own thread; this aborts on the first violation.

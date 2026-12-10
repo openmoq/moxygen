@@ -649,7 +649,7 @@ CO_TEST_P_X(MoQAuthorityPathTest, PathInClientSetupConflictsWithPreSetPath) {
   EXPECT_TRUE(result.hasException() || serverWt_->isSessionClosed());
 }
 
-class Draft18GoawayRequestRejectionTest : public MoQSessionTest {
+class GoawayRequestRejectionTest : public MoQSessionTest {
  protected:
   std::shared_ptr<testing::NiceMock<MockTrackConsumer>>
   makeKeepAliveConsumer() {
@@ -705,10 +705,11 @@ class Draft18GoawayRequestRejectionTest : public MoQSessionTest {
       co_return;
     }
 
-    // Server's first uni stream id is 3 (QUIC-style: server uses odd uni
-    // stream id type = 3). The session's outgoing uni control stream is the
-    // first uni stream the server creates.
-    auto serverControl = serverWt_->writeHandles[3];
+    // The server writes control data on its first uni stream (3) from draft 18,
+    // and on the client's bidi stream (0) before that.
+    auto serverControl =
+        serverWt_->writeHandles
+            [useUniControlStreams(getServerSelectedVersion()) ? 3 : 0];
     CHECK(serverControl != nullptr);
     serverControl->setImmediateDelivery(false);
     serverSession_->goaway(Goaway{});
@@ -734,7 +735,11 @@ class Draft18GoawayRequestRejectionTest : public MoQSessionTest {
     if (!errorCode.has_value()) {
       co_return;
     }
-    EXPECT_EQ(*errorCode, RequestErrorCode::GOING_AWAY);
+    EXPECT_EQ(
+        *errorCode,
+        hasGoingAwayRequestError(getServerSelectedVersion())
+            ? RequestErrorCode::GOING_AWAY
+            : RequestErrorCode::INTERNAL_ERROR);
     clientSession_->close(SessionCloseErrorCode::NO_ERROR);
   }
 
@@ -769,20 +774,26 @@ class Draft18GoawayRequestRejectionTest : public MoQSessionTest {
 };
 
 INSTANTIATE_TEST_SUITE_P(
-    Draft18GoawayRequestRejectionTest,
-    Draft18GoawayRequestRejectionTest,
-    testing::Values(VersionParams{{kVersionDraft18}, kVersionDraft18}),
+    GoawayRequestRejectionTest,
+    GoawayRequestRejectionTest,
+    testing::Values(
+        VersionParams{{kVersionDraft16}, kVersionDraft16},
+        VersionParams{{kVersionDraft18}, kVersionDraft18},
+        VersionParams{{kVersionDraft22}, kVersionDraft22}),
     versionParamsName);
+
+// Before draft 18 a GOAWAY does not stop the receiver's own requests.
+class Draft18GoawayLocalRejectionTest : public GoawayRequestRejectionTest {};
 
 INSTANTIATE_TEST_SUITE_P(
-    Draft22GoawayRequestRejectionTest,
-    Draft18GoawayRequestRejectionTest,
-    testing::Values(VersionParams{{kVersionDraft22}, kVersionDraft22}),
+    Draft18GoawayLocalRejectionTest,
+    Draft18GoawayLocalRejectionTest,
+    testing::Values(
+        VersionParams{{kVersionDraft18}, kVersionDraft18},
+        VersionParams{{kVersionDraft22}, kVersionDraft22}),
     versionParamsName);
 
-CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
-    SentGoawayRejectsInboundSubscribe) {
+CO_TEST_P_X(GoawayRequestRejectionTest, SentGoawayRejectsInboundSubscribe) {
   co_await expectInboundRequestRejectedAfterGoaway(
       "SUBSCRIBE", [this]() -> folly::coro::Task<RequestErrorCode> {
         auto result = co_await clientSession_->subscribe(
@@ -795,7 +806,7 @@ CO_TEST_P_X(
       });
 }
 
-CO_TEST_P_X(Draft18GoawayRequestRejectionTest, SentGoawayRejectsInboundFetch) {
+CO_TEST_P_X(GoawayRequestRejectionTest, SentGoawayRejectsInboundFetch) {
   co_await expectInboundRequestRejectedAfterGoaway(
       "FETCH", [this]() -> folly::coro::Task<RequestErrorCode> {
         auto result = co_await clientSession_->fetch(
@@ -808,9 +819,7 @@ CO_TEST_P_X(Draft18GoawayRequestRejectionTest, SentGoawayRejectsInboundFetch) {
       });
 }
 
-CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
-    SentGoawayRejectsInboundPublish) {
+CO_TEST_P_X(GoawayRequestRejectionTest, SentGoawayRejectsInboundPublish) {
   co_await expectInboundRequestRejectedAfterGoaway(
       "PUBLISH", [this]() -> folly::coro::Task<RequestErrorCode> {
         PublishRequest pub{
@@ -835,9 +844,7 @@ CO_TEST_P_X(
       });
 }
 
-CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
-    SentGoawayRejectsInboundTrackStatus) {
+CO_TEST_P_X(GoawayRequestRejectionTest, SentGoawayRejectsInboundTrackStatus) {
   co_await expectInboundRequestRejectedAfterGoaway(
       "TRACK_STATUS", [this]() -> folly::coro::Task<RequestErrorCode> {
         auto result = co_await clientSession_->trackStatus(getTrackStatus());
@@ -850,7 +857,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
+    GoawayRequestRejectionTest,
     SentGoawayRejectsInboundPublishNamespace) {
   co_await expectInboundRequestRejectedAfterGoaway(
       "PUBLISH_NAMESPACE", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -865,7 +872,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
+    GoawayRequestRejectionTest,
     SentGoawayRejectsInboundSubscribeNamespace) {
   co_await expectInboundRequestRejectedAfterGoaway(
       "SUBSCRIBE_NAMESPACE", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -880,7 +887,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
+    Draft18GoawayLocalRejectionTest,
     ReceivedGoawayRejectsLocalSubscribe) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "SUBSCRIBE", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -894,9 +901,7 @@ CO_TEST_P_X(
       });
 }
 
-CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
-    ReceivedGoawayRejectsLocalFetch) {
+CO_TEST_P_X(Draft18GoawayLocalRejectionTest, ReceivedGoawayRejectsLocalFetch) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "FETCH", [this]() -> folly::coro::Task<RequestErrorCode> {
         auto result = co_await clientSession_->fetch(
@@ -910,7 +915,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
+    Draft18GoawayLocalRejectionTest,
     ReceivedGoawayRejectsLocalPublish) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "PUBLISH", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -933,7 +938,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
+    Draft18GoawayLocalRejectionTest,
     ReceivedGoawayRejectsLocalTrackStatus) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "TRACK_STATUS", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -947,7 +952,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
+    Draft18GoawayLocalRejectionTest,
     ReceivedGoawayRejectsLocalPublishNamespace) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "PUBLISH_NAMESPACE", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -962,7 +967,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayRequestRejectionTest,
+    Draft18GoawayLocalRejectionTest,
     ReceivedGoawayRejectsLocalSubscribeNamespace) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "SUBSCRIBE_NAMESPACE", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -991,7 +996,7 @@ CO_TEST_P_X(MoQSessionTest, LocalNamespaceRequestsFailAfterClose) {
   EXPECT_TRUE(subTracks.hasError());
 }
 
-class Draft18GoawayTimeoutTest : public MoQSessionTest {
+class GoawayTimeoutTest : public MoQSessionTest {
  protected:
   folly::coro::Task<std::shared_ptr<Publisher::SubscriptionHandle>>
   openPeerSubscription() {
@@ -1011,14 +1016,15 @@ class Draft18GoawayTimeoutTest : public MoQSessionTest {
 };
 
 INSTANTIATE_TEST_SUITE_P(
-    Draft18GoawayTimeoutTest,
-    Draft18GoawayTimeoutTest,
+    GoawayTimeoutTest,
+    GoawayTimeoutTest,
     testing::Values(
+        VersionParams{{kVersionDraft16}, kVersionDraft16},
         VersionParams{{kVersionDraft18}, kVersionDraft18},
         VersionParams{{kVersionDraft22}, kVersionDraft22}),
     versionParamsName);
 
-CO_TEST_P_X(Draft18GoawayTimeoutTest, TimeoutClosesOpenPeerSubscription) {
+CO_TEST_P_X(GoawayTimeoutTest, TimeoutClosesOpenPeerSubscription) {
   auto subscription = co_await openPeerSubscription();
   if (!subscription) {
     co_return;
@@ -1041,7 +1047,7 @@ CO_TEST_P_X(Draft18GoawayTimeoutTest, TimeoutClosesOpenPeerSubscription) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
-CO_TEST_P_X(Draft18GoawayTimeoutTest, ClosingPeerSubscriptionCancelsTimeout) {
+CO_TEST_P_X(GoawayTimeoutTest, ClosingPeerSubscriptionCancelsTimeout) {
   auto subscription = co_await openPeerSubscription();
   if (!subscription) {
     co_return;
@@ -1061,9 +1067,80 @@ CO_TEST_P_X(Draft18GoawayTimeoutTest, ClosingPeerSubscriptionCancelsTimeout) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
-CO_TEST_P_X(
-    Draft18GoawayTimeoutTest,
-    ZeroTimeoutDoesNotCloseOpenPeerSubscription) {
+// The server sends GOAWAY from its CLIENT_SETUP callback, as a relay does when
+// it redirects a new session.
+class GoawayDuringSetupTest : public MoQSessionTest {
+ public:
+  static constexpr std::string_view kNewSessionUri = "moqt://relay-b.example";
+
+  folly::Expected<folly::Unit, SessionCloseErrorCode> validateAuthority(
+      const moxygen::Setup& /* clientSetup */,
+      uint64_t /* negotiatedVersion */,
+      std::shared_ptr<MoQSession> session) override {
+    Goaway goaway;
+    goaway.newSessionUri = kNewSessionUri;
+    session->goaway(std::move(goaway));
+    return folly::unit;
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    GoawayDuringSetupTest,
+    GoawayDuringSetupTest,
+    testing::ValuesIn(getSupportedVersionParams()),
+    versionParamsName);
+
+CO_TEST_P_X(GoawayDuringSetupTest, SentOnceSetupCompletes) {
+  folly::coro::Baton goawayReceived;
+  std::string newSessionUri;
+  EXPECT_CALL(*clientPublisher, goaway(_)).WillOnce([&](const Goaway& goaway) {
+    newSessionUri = goaway.newSessionUri;
+    goawayReceived.post();
+  });
+  // With nothing open, the server closes once the GOAWAY is flushed, which can
+  // cancel the client's setup() before it returns.
+  co_await folly::coro::co_awaitTry(setupMoQSession());
+  co_await goawayReceived;
+  EXPECT_EQ(newSessionUri, kNewSessionUri);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// Draft 16 carries requests on the control stream, so a request can arrive in
+// the same read as CLIENT_SETUP.
+using LegacyGoawayDuringSetupTest = GoawayDuringSetupTest;
+INSTANTIATE_TEST_SUITE_P(
+    LegacyGoawayDuringSetupTest,
+    LegacyGoawayDuringSetupTest,
+    testing::Values(VersionParams{{kVersionDraft16}, kVersionDraft16}),
+    versionParamsName);
+
+CO_TEST_P_X(LegacyGoawayDuringSetupTest, RefusesRequestSentWithSetup) {
+  RecordingSessionCloseCallback closeCallback;
+  serverSession_->setSessionCloseCallback(&closeCallback);
+  serverSession_->setPublishHandler(serverPublisher);
+  serverSession_->start();
+  EXPECT_CALL(*serverPublisher, subscribe(_, _)).Times(0);
+
+  MoQFrameWriter writer;
+  writer.initializeVersion(getServerSelectedVersion());
+  folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
+  EXPECT_TRUE(writeClientSetup(
+                  writeBuf,
+                  getClientSetup(initialMaxRequestID_),
+                  getServerSelectedVersion())
+                  .hasValue());
+  EXPECT_TRUE(
+      writer.writeSubscribeRequest(writeBuf, getSubscribe(kTestTrackName))
+          .hasValue());
+  auto bidi = clientWt_->createBidiStream();
+  EXPECT_TRUE(bidi.hasValue());
+  bidi->writeHandle->writeStreamData(writeBuf.move(), false, nullptr);
+
+  co_await closeCallback.closed;
+  EXPECT_EQ(closeCallback.errorCode, SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(GoawayTimeoutTest, ZeroTimeoutDoesNotCloseOpenPeerSubscription) {
   auto subscription = co_await openPeerSubscription();
   if (!subscription) {
     co_return;
@@ -1085,7 +1162,7 @@ CO_TEST_P_X(
 }
 
 // Waiting for acks does not push the close past a sooner GOAWAY deadline.
-CO_TEST_P_X(Draft18GoawayTimeoutTest, DrainFlushKeepsSoonerGoawayDeadline) {
+CO_TEST_P_X(GoawayTimeoutTest, DrainFlushKeepsSoonerGoawayDeadline) {
   co_await setupMoQSession();
   for (auto& [id, stream] : serverWt_->writeHandles) {
     stream->setImmediateDelivery(false);
