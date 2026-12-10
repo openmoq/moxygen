@@ -2797,6 +2797,44 @@ TEST_F(MoQForwarderResumeTest, RelativeFilterDuringPendingResumeUsesUpstream) {
   EXPECT_EQ(other->range.start, (AbsoluteLocation{13, 0}));
 }
 
+// Test: a fill that waits for upstream's Largest Object uses the filter and
+// priority from its own update, even if a later update replaces them.
+TEST_F(MoQForwarderResumeTest, FillKeepsFilterFromItsUpdate) {
+  auto other = addPausedSubscriber(RequestID(5));
+  auto resume = startForwardUpdate(subscriber_, RequestID(2), true);
+  ASSERT_EQ(callback_->promises.size(), 1);
+
+  auto update = [&](RequestID requestID, AbsoluteLocation start, uint8_t pri) {
+    RequestUpdate u;
+    u.requestID = requestID;
+    u.existingRequestID = RequestID(5);
+    u.filter = LocationFilter::absoluteStart(start);
+    u.priority = pri;
+    return u;
+  };
+  auto withFill = update(RequestID(6), {11, 0}, 7);
+  withFill.fill = FillParameters{};
+  auto filled =
+      folly::coro::co_withExecutor(&executor_, other->requestUpdate(withFill))
+          .start();
+  auto replaced =
+      folly::coro::co_withExecutor(
+          &executor_, other->requestUpdate(update(RequestID(7), {12, 0}, 9)))
+          .start();
+  executor_.drain();
+  EXPECT_FALSE(filled.isReady());
+  ASSERT_TRUE(replaced.isReady());
+
+  callback_->promises[0].complete(AbsoluteLocation{12, 2});
+  executor_.drain();
+  ASSERT_TRUE(filled.isReady());
+  ASSERT_EQ(callback_->fills.size(), 1);
+  auto* range = std::get_if<StandaloneFetch>(&callback_->fills[0].args);
+  ASSERT_NE(range, nullptr);
+  EXPECT_EQ(range->start, (AbsoluteLocation{11, 0}));
+  EXPECT_EQ(callback_->fills[0].priority, 7);
+}
+
 // Test: updateLargest moves a start that depends on Largest, and leaves an
 // absolute or unfiltered start where it was.
 TEST_F(MoQForwarderTest, UpdateLargestMovesARelativeStart) {

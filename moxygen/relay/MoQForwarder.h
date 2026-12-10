@@ -203,7 +203,15 @@ class MoQForwarder : public TrackConsumer {
     void requestFill(
         RequestID fillRequestID,
         const FillParameters& fill,
-        std::optional<AbsoluteLocation> largest);
+        std::optional<AbsoluteLocation> largest) {
+      requestFill(fillRequestID, fill, largest, filter, priority);
+    }
+    void requestFill(
+        RequestID fillRequestID,
+        const FillParameters& fill,
+        std::optional<AbsoluteLocation> largest,
+        const LocationFilter& fillFilter,
+        uint8_t fillPriority);
 
     void unsubscribe(
         ResetStreamErrorCode /*code*/ =
