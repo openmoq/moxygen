@@ -244,12 +244,10 @@ void MoQPicoQuicShardedServer::start(
 
 void MoQPicoQuicShardedServer::rejectNewConnections(bool reject) {
   for (auto& shard : shards_) {
-    shard.evb->runInEventBaseThread(
-        [weakServer = std::weak_ptr<ShardServer>(shard.server), reject] {
-          if (auto server = weakServer.lock()) {
-            server->rejectNewConnections(reject);
-          }
-        });
+    // teardown() resets the server on this EventBase, after this task.
+    shard.evb->runInEventBaseThread([server = shard.server.get(), reject] {
+      server->rejectNewConnections(reject);
+    });
   }
 }
 
