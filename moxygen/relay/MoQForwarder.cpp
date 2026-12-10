@@ -1118,6 +1118,9 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
   // Only update new group request if provided
   forwarder->tryProcessNewGroupRequest(requestUpdate.params);
 
+  // A later update can replace these during the wait.
+  auto fillFilter = filter;
+  auto fillPriority = priority;
   // The gap from a pause ends at the Largest Object in upstream's reply. A fill
   // or a relative filter resolves against it too, even without a resume here.
   if (resumed || requestUpdate.fill ||
@@ -1143,7 +1146,11 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
   // After the wait, so a fill resolves against the source's Largest.
   if (requestUpdate.fill && forwarder) {
     requestFill(
-        requestUpdate.requestID, *requestUpdate.fill, forwarder->largest());
+        requestUpdate.requestID,
+        *requestUpdate.fill,
+        forwarder->largest(),
+        fillFilter,
+        fillPriority);
   }
   co_return ok;
 }
@@ -1151,17 +1158,19 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
 void MoQForwarder::Subscriber::requestFill(
     RequestID fillRequestID,
     const FillParameters& fill,
-    std::optional<AbsoluteLocation> largest) {
+    std::optional<AbsoluteLocation> largest,
+    const LocationFilter& fillFilter,
+    uint8_t fillPriority) {
   if (!forwarder || !forwarder->callback_ || !trackConsumer) {
     return;
   }
   auto fetch = makeFillFetch(
       forwarder->fullTrackName(),
       fillRequestID,
-      filter,
+      fillFilter,
       fill,
       largest,
-      priority,
+      fillPriority,
       params);
   if (!fetch) {
     return;
