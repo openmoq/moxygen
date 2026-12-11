@@ -876,13 +876,13 @@ void MoQForwarder::renewForwarding() {
 }
 
 void MoQForwarder::fireForwardChanged(bool forward) {
-  LargestPromise largest;
-  if (forward) {
-    auto state = std::make_shared<LargestPromise::State>();
-    pendingLargest_.push_back(state);
-    largest = LargestPromise(std::move(state));
-  }
-  callback_->forwardChanged(this, forward, std::move(largest));
+  callback_->forwardChanged(
+      this, forward, forward ? expectLargest() : LargestPromise());
+}
+
+MoQForwarder::LargestPromise MoQForwarder::expectLargest() {
+  return LargestPromise(
+      pendingLargest_.emplace_back(std::make_shared<LargestPromise::State>()));
 }
 
 void MoQForwarder::applyFulfilledLargest() {
@@ -1137,11 +1137,10 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
       resolveStart(forwarder->largest());
     }
   }
-  if (requestUpdate.forward.has_value() && shouldForward && joiningLocation) {
-    // The end of the gap that the subscriber can now fetch.
+  // After a resume, this is the end of the gap that the subscriber can fetch.
+  if (auto largest = forwarder ? forwarder->largest() : joiningLocation) {
     ok.requestSpecificParams.emplace_back(
-        folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT),
-        *joiningLocation);
+        folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT), *largest);
   }
   // After the wait, so a fill resolves against the source's Largest.
   if (requestUpdate.fill && forwarder) {

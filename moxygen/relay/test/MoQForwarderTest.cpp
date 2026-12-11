@@ -2994,6 +2994,57 @@ TEST_F(MoQForwarderResumeTest, LargestReadyEmptyUnlessPending) {
   EXPECT_EQ(forwarder_->largest(), (AbsoluteLocation{12, 2}));
 }
 
+// Test: the forwarder's owner can make an update wait for a Largest Object that
+// no forwardChanged asked for.
+TEST_F(MoQForwarderResumeTest, ExpectLargestHoldsARelativeFilter) {
+  auto largest = forwarder_->expectLargest();
+  EXPECT_TRUE(callback_->promises.empty());
+  EXPECT_TRUE(forwarder_->largestReady().has_value());
+
+  RequestUpdate update;
+  update.requestID = RequestID(2);
+  update.existingRequestID = RequestID(1);
+  update.filter = LocationFilter::relativeStart(0);
+  auto ok = folly::coro::co_withExecutor(
+                &executor_, subscriber_->requestUpdate(update))
+                .start();
+  executor_.drain();
+  EXPECT_FALSE(ok.isReady());
+
+  largest.complete(AbsoluteLocation{12, 2});
+  executor_.drain();
+  ASSERT_TRUE(ok.isReady());
+  EXPECT_EQ(okLargest(*std::move(ok).get()), (AbsoluteLocation{12, 2}));
+  EXPECT_EQ(subscriber_->range.start, (AbsoluteLocation{13, 0}));
+  EXPECT_FALSE(forwarder_->largestReady().has_value());
+}
+
+// Test: REQUEST_UPDATE_OK reports the track's Largest Object for any update,
+// paused or forwarding, and omits it on a track without objects.
+TEST_F(MoQForwarderTest, UpdateOkReportsTheTracksLargest) {
+  auto forwarder = std::make_shared<MoQForwarder>(kFwdTestTrackName);
+  auto subscriber =
+      addSubscriber(*forwarder, createMockSession(), createMockConsumer());
+  auto update = [&](std::optional<bool> forward) {
+    RequestUpdate req;
+    req.requestID = RequestID(2);
+    req.existingRequestID = RequestID(0);
+    req.priority = 7;
+    req.forward = forward;
+    return okLargest(
+        *folly::coro::blockingWait(subscriber->requestUpdate(req)));
+  };
+  EXPECT_EQ(update(std::nullopt), std::nullopt);
+
+  forwarder->updateLargest(10, 5);
+  EXPECT_EQ(update(std::nullopt), (AbsoluteLocation{10, 5}));
+  EXPECT_EQ(update(true), (AbsoluteLocation{10, 5}));
+
+  EXPECT_EQ(update(false), (AbsoluteLocation{10, 5}));
+  forwarder->updateLargest(12, 2);
+  EXPECT_EQ(update(std::nullopt), (AbsoluteLocation{12, 2}));
+}
+
 // Test: a callback that overrides only forwardChanged(fwd, forward) does not
 // make a resume wait.
 TEST_F(MoQForwarderTest, DefaultCallbackResumeDoesNotWait) {
