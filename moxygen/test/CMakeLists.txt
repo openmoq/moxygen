@@ -84,6 +84,7 @@ moxygen_add_test(TARGET MoQFiltersTests
   SOURCES
     MoQFiltersTest.cpp
   DEPENDS
+    moxygen_moq_filters
     moqtestutils
     testmain
 )

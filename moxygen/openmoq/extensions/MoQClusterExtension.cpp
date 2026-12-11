@@ -38,8 +38,7 @@ folly::Expected<std::string, ErrorCode> encodeRelayHopPath(
   }
 
   folly::IOBufQueue encoded{folly::IOBufQueue::cacheChainLength()};
-  MoQFrameWriter writer;
-  writer.initializeVersion(version);
+  MoQFrameWriter writer(version);
   size_t size = 0;
   bool error = false;
   folly::F14FastSet<uint64_t> seen;

@@ -41,6 +41,10 @@ struct LaneManagerAbrOptions {
   HoldLimits holdLimits;
   // Read the catalog once with a FETCH instead of subscribing to it.
   bool immutableCatalog{false};
+  bool includePassthroughTracks{false};
+  // Drop new source groups and wait indefinitely for a complete target group
+  // beyond the group where the switch was planned.
+  bool hardSwitching{false};
   // PassThrough leaves initialization to the upstream payload or the client.
   InitializationMode initializationMode{InitializationMode::PrependCatalogInit};
   // Maximum wait for an initial ready lane after acquiring the catalog.
@@ -89,13 +93,14 @@ class MoQLaneManager : public std::enable_shared_from_this<MoQLaneManager> {
   void onPolicyChanged(Role role);
 
  private:
-  void recordSwitchOutcome(const SwitchOutcome& outcome) const;
-
   class LaneConsumer;
   class PendingSubscription;
   class VirtualHandle;
   struct LaneEntry;
   struct SubscriptionSet;
+
+  void recordSwitchOutcome(SubscriptionSet& set, const SwitchOutcome& outcome)
+      const;
 
   static Publisher::SubscribeResult makeSubscribeError(
       RequestID requestID,

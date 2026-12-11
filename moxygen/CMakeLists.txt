@@ -158,6 +158,12 @@ moxygen_add_library(moxygen_moq_consumers
     proxygen::proxygen_http_webtransport
 )
 
+moxygen_add_library(moxygen_moq_filters
+  EXPORTED_DEPS
+    moxygen_moq
+    moxygen_moq_consumers
+)
+
 moxygen_add_library(moxygen_moq_server_base
   SRCS
     MoQServerBase.cpp
@@ -182,7 +188,6 @@ moxygen_add_library(moxygen_moq_server
     proxygen::proxygen_http_session_hq_session
     proxygen::proxygen_http_webtransport_httpwebtransport
     proxygen::proxygen_http_webtransport_quic_wt_session
-    proxygen::proxygen_http_webtransport_quicwebtransport
     mvfst::mvfst_common_address_quic_socket_address_bridge
     Folly::folly_exception_string
     Folly::folly_function

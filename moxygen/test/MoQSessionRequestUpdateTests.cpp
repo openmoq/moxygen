@@ -1512,8 +1512,8 @@ CO_TEST_P_X(MoQSessionTest, PauseDropsSubgroupWaitingForCredit) {
   std::shared_ptr<MockSubscriptionHandle> serverHandle;
   std::shared_ptr<TrackConsumer> trackConsumer;
   expectSubscribe(
-      [&serverHandle, &trackConsumer](auto sub, auto pub)
-          -> TaskSubscribeResult {
+      [&serverHandle, &trackConsumer](
+          auto sub, auto pub) -> TaskSubscribeResult {
         trackConsumer = pub;
         serverHandle = makeSubscribeOkResult(sub, AbsoluteLocation{0, 0});
         co_return serverHandle;
@@ -1536,8 +1536,7 @@ CO_TEST_P_X(MoQSessionTest, PauseDropsSubgroupWaitingForCredit) {
         if (begun.hasValue()) {
           subgroup = *begun;
           EXPECT_TRUE(
-              subgroup
-                  ->object(0, moxygen::test::makeBuf(10), noExtensions())
+              subgroup->object(0, moxygen::test::makeBuf(10), noExtensions())
                   .hasValue());
         }
       })
