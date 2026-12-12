@@ -144,6 +144,11 @@ class OpenMOQServerTest : public ::testing::Test {
       std::string path) {
     H3ConnectCallback callback;
     proxygen::HQConnector connector(&callback, 5s);
+    // The server closes a connection that sends H3_DATAGRAM without QUIC
+    // datagram support.
+    quic::TransportSettings ts;
+    ts.datagramConfig.enabled = true;
+    connector.setTransportSettings(ts);
     connector.setSupportedQuicVersions({quic::QuicVersion::QUIC_V1});
     connector.setH3Settings(
         {{proxygen::SettingsId::ENABLE_CONNECT_PROTOCOL, 1},
