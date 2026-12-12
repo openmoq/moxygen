@@ -145,6 +145,10 @@ class MoQForwarder : public TrackConsumer {
     replaceDuplicateSubscriptions_ = replace;
   }
 
+  // For a source that has yet to report its Largest Object. largestReady()
+  // waits until the returned promise completes.
+  LargestPromise expectLargest();
+
   // Ready when every pending LargestPromise completes, after which largest()
   // includes their values. Empty when no promise is pending.
   std::optional<folly::SemiFuture<folly::Unit>> largestReady();
