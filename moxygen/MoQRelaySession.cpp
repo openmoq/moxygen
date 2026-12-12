@@ -444,16 +444,6 @@ void MoQRelaySession::onRequestUpdate(RequestUpdate requestUpdate) {
       return;
     }
     retireRequestID(/*signalWriteLoop=*/true);
-    if (shouldRejectNewPeerRequestDueToGoaway()) {
-      XLOG(DBG1)
-          << "Rejecting publishNamespace request update, GOAWAY/draining sess="
-          << this;
-      requestUpdateError(
-          RequestError{
-              requestID, RequestErrorCode::GOING_AWAY, "Session going away"},
-          existingRequestID);
-      return;
-    }
     if (closeSessionIfRequestIDInvalid(
             existingRequestID, false, false, false)) {
       return;
@@ -470,16 +460,6 @@ void MoQRelaySession::onRequestUpdate(RequestUpdate requestUpdate) {
       return;
     }
     retireRequestID(/*signalWriteLoop=*/true);
-    if (shouldRejectNewPeerRequestDueToGoaway()) {
-      XLOG(DBG1)
-          << "Rejecting subscribeNamespace request update, GOAWAY/draining sess="
-          << this;
-      requestUpdateError(
-          RequestError{
-              requestID, RequestErrorCode::GOING_AWAY, "Session going away"},
-          existingRequestID);
-      return;
-    }
     if (closeSessionIfRequestIDInvalid(
             existingRequestID, false, false, false)) {
       return;
@@ -495,16 +475,6 @@ void MoQRelaySession::onRequestUpdate(RequestUpdate requestUpdate) {
       return;
     }
     retireRequestID(/*signalWriteLoop=*/true);
-    if (shouldRejectNewPeerRequestDueToGoaway()) {
-      XLOG(DBG1)
-          << "Rejecting subscribeTracks request update, GOAWAY/draining sess="
-          << this;
-      requestUpdateError(
-          RequestError{
-              requestID, RequestErrorCode::GOING_AWAY, "Session going away"},
-          existingRequestID);
-      return;
-    }
     if (closeSessionIfRequestIDInvalid(
             existingRequestID, false, false, false)) {
       return;
@@ -577,8 +547,12 @@ MoQRelaySession::sendRequestUpdateOnBidi(
     RequestUpdate reqUpdate,
     RequestID existingRequestID,
     std::shared_ptr<BidiStreamControl> control) {
-  if (auto refusal = refuseNewLocalRequest(/*allowedWhileDraining=*/true)) {
-    co_return folly::makeUnexpected(std::move(*refusal));
+  if (isClosed()) {
+    co_return folly::makeUnexpected(
+        RequestError{
+            failedLocalRequestID(),
+            RequestErrorCode::INTERNAL_ERROR,
+            "Session closed"});
   }
   // Draft 18+ carries the update on the subscription's own bidi request stream.
   // Pre-18 there are no per-request bidi streams, so it rides the shared
@@ -1072,9 +1046,7 @@ void MoQRelaySession::onPublishNamespaceImpl(
                << this;
     publishNamespaceError(
         PublishNamespaceError{
-            pubNs.requestID,
-            PublishNamespaceErrorCode::GOING_AWAY,
-            "Session going away"},
+            pubNs.requestID, goawayRequestErrorCode(), "Session going away"},
         *replyContext);
     return;
   }
@@ -1101,6 +1073,16 @@ folly::coro::Task<void> MoQRelaySession::handlePublishNamespace(
   co_await folly::coro::co_safe_point;
   folly::RequestContextScopeGuard guard;
   setRequestSession();
+  // The application can clear the handler while this request is queued.
+  if (!subscribeHandler_) {
+    publishNamespaceError(
+        PublishNamespaceError{
+            publishNamespace.requestID,
+            PublishNamespaceErrorCode::NOT_SUPPORTED,
+            "Not a subscriber"},
+        *replyContext);
+    co_return;
+  }
   auto pubNsCb = std::make_shared<SubscriberPublishNamespaceCallback>(
       std::static_pointer_cast<MoQRelaySession>(shared_from_this()),
       publishNamespace.requestID,
@@ -1425,9 +1407,7 @@ void MoQRelaySession::onSubscribeNamespaceImpl(
                << this;
     subscribeNamespaceError(
         SubscribeNamespaceError{
-            sa.requestID,
-            SubscribeNamespaceErrorCode::GOING_AWAY,
-            "Session going away"},
+            sa.requestID, goawayRequestErrorCode(), "Session going away"},
         std::move(subNsReply));
     return;
   }
@@ -1504,6 +1484,16 @@ folly::coro::Task<void> MoQRelaySession::handleSubscribeNamespace(
   co_await folly::coro::co_safe_point;
   folly::RequestContextScopeGuard guard;
   setRequestSession();
+  // The application can clear the handler while this request is queued.
+  if (!publishHandler_) {
+    subscribeNamespaceError(
+        SubscribeNamespaceError{
+            subNs.requestID,
+            SubscribeNamespaceErrorCode::NOT_SUPPORTED,
+            "Not a publisher"},
+        std::move(subNsReply));
+    co_return;
+  }
   auto publishHandle = std::make_shared<MoQNamespacePublishHandle>(
       subNsReply, getMessageParameterExtensions());
   auto token = co_await folly::coro::co_current_cancellation_token;
@@ -1838,6 +1828,16 @@ folly::coro::Task<void> MoQRelaySession::handleSubscribeTracks(
   co_await folly::coro::co_safe_point;
   folly::RequestContextScopeGuard guard;
   setRequestSession();
+  // The application can clear the handler while this request is queued.
+  if (!publishHandler_) {
+    subscribeTracksError(
+        SubscribeTracksError{
+            subTracks.requestID,
+            SubscribeTracksErrorCode::NOT_SUPPORTED,
+            "Not a publisher"},
+        std::move(subTracksReply));
+    co_return;
+  }
   std::shared_ptr<Publisher::TracksPublishHandle> tracksPublishHandle =
       subTracksReply;
   auto token = co_await folly::coro::co_current_cancellation_token;
