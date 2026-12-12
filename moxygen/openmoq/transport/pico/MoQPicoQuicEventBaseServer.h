@@ -63,6 +63,11 @@ class MoQPicoQuicEventBaseServer : public MoQPicoServerBase {
   // Call from the EventBase thread.
   void startAcceptingPackets();
 
+  // While reject is true, new connections are closed with CONNECTION_REFUSED.
+  // Established ones are not affected. Call from the EventBase thread, after
+  // start().
+  void rejectNewConnections(bool reject);
+
   /**
    * Stop the server: cancel the wake timer, pause socket reads, free picoquic.
    * Must be called from the EventBase thread.

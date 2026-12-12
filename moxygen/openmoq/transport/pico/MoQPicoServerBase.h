@@ -67,6 +67,8 @@ class MoQPicoServerBase : public MoQServerBase {
   }
 
  protected:
+  static constexpr uint32_t kMaxConnections = 1000000;
+
   /**
    * Returns the raw stats callback pointer for subclasses that need to wire
    * it into lower-level I/O handlers (e.g. PicoQuicSocketHandler).

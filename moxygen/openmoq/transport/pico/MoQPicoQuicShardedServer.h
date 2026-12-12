@@ -71,6 +71,13 @@ class MoQPicoQuicShardedServer : public MoQServerBase {
   // called from a shard's EventBase thread.
   void stop() override;
 
+  /**
+   * While reject is true, new connections are closed with CONNECTION_REFUSED.
+   * Established ones are not affected. Posts to each shard's EventBase without
+   * waiting. Must not run concurrently with itself, start() or stop().
+   */
+  void rejectNewConnections(bool reject);
+
   [[nodiscard]] folly::SocketAddress getAddress() const override {
     return boundAddr_;
   }
