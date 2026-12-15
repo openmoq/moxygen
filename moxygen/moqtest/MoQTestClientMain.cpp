@@ -91,6 +91,13 @@ DEFINE_uint64(object_increment, moxygen::kDefaultIncrement, "Object increment");
 DEFINE_bool(send_end_of_group_markers, false, "Send end of group markers");
 DEFINE_int64(test_integer_extension, -1, "Test integer extension");
 DEFINE_int64(test_variable_extension, -1, "Test variable extension");
+DEFINE_bool(
+    expect_first_object_signal,
+    true,
+    "From draft 18 on, check that every subgroup header says it begins with "
+    "its first object. A relay cannot mark a stream whose publisher's draft is "
+    "older than 18, so a run whose publisher speaks such a draft sets this "
+    "false.");
 DEFINE_uint64(
     publisher_delivery_timeout,
     moxygen::kDefaultPublisherDeliveryTimeout,
@@ -282,6 +289,7 @@ int main(int argc, char** argv) {
   auto url = proxygen::URL(FLAGS_url);
   std::shared_ptr<moxygen::MoQTestClient> client =
       moxygen::MoQTestClient::create(&evb, url, transportType);
+  client->setExpectFirstObjectSignal(FLAGS_expect_first_object_signal);
   client->setGroupsToValidate(FLAGS_groups);
 
   std::shared_ptr<moxygen::MLogger> logger;

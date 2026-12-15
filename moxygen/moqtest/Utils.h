@@ -88,6 +88,19 @@ BeginSubgroupOptions subgroupOptionsFor(
     uint64_t subgroupID,
     bool includeTimestampExtension = false);
 
+// True when a subgroup that the test server opened from its first object
+// does not say so, and the run can expect it to: the negotiated draft
+// carries the signal from 18 on, the run expects it, and the subgroup is
+// not in the group where a joining subscription took its first object. A
+// join can start partway through that group, and a relay then opens each
+// of the group's subgroups at the first object it forwards.
+bool firstObjectSignalMissing(
+    uint64_t draftMajor,
+    bool expectSignal,
+    const BeginSubgroupOptions& options,
+    uint64_t group,
+    std::optional<uint64_t> seededGroup);
+
 // An inclusive slice of a generated track, snapped onto the group and object
 // grid the track parameters describe.  Only the boundary groups are partially
 // covered.  A default-constructed window is empty.
