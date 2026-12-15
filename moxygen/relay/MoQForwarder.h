@@ -9,7 +9,9 @@
 #include "moxygen/MoQLocation.h"
 #include "moxygen/MoQSession.h"
 
+#include <folly/Executor.h>
 #include <folly/container/F14Set.h>
+#include <folly/futures/SharedPromise.h>
 #include <folly/hash/Hash.h>
 
 namespace moxygen {
@@ -58,8 +60,44 @@ class MoQForwarder : public TrackConsumer {
   void setLargest(AbsoluteLocation largest);
 
   std::optional<AbsoluteLocation> largest() {
+    applyFulfilledLargest();
     return largest_;
   }
+
+  // The source's Largest Object once it forwards again. Resuming subscribers
+  // wait until complete(). Destroying it completes it empty. complete() can
+  // run on any thread. Waiters resume on their own executor.
+  class LargestPromise {
+   public:
+    using State = folly::SharedPromise<std::optional<AbsoluteLocation>>;
+
+    // Empty: complete() does nothing.
+    LargestPromise() = default;
+    explicit LargestPromise(std::shared_ptr<State> state)
+        : state_(std::move(state)) {}
+    LargestPromise(LargestPromise&&) noexcept = default;
+    LargestPromise& operator=(LargestPromise&& other) noexcept {
+      if (this != &other) {
+        complete(std::nullopt);
+        state_ = std::move(other.state_);
+      }
+      return *this;
+    }
+    LargestPromise(const LargestPromise&) = delete;
+    LargestPromise& operator=(const LargestPromise&) = delete;
+    ~LargestPromise() {
+      complete(std::nullopt);
+    }
+
+    void complete(std::optional<AbsoluteLocation> largest) {
+      if (auto state = std::exchange(state_, nullptr)) {
+        state->setValue(largest);
+      }
+    }
+
+   private:
+    std::shared_ptr<State> state_;
+  };
 
   class Callback {
    public:
@@ -76,6 +114,14 @@ class MoQForwarder : public TrackConsumer {
       forwardChanged(fwd);
     }
     virtual void forwardChanged(MoQForwarder*) {}
+    // The forwarder calls this overload. largest is empty when forward is
+    // false. The default destroys it, so subscribers do not wait.
+    virtual void forwardChanged(
+        MoQForwarder* fwd,
+        bool forward,
+        LargestPromise /*largest*/) {
+      forwardChanged(fwd, forward);
+    }
     // This fires whenever an unseen NGR is received
     virtual void newGroupRequested(MoQForwarder*, uint64_t /*group*/) {}
     // Serve `fetch` into consumer->beginFill(fetch.requestID).
@@ -98,6 +144,10 @@ class MoQForwarder : public TrackConsumer {
   void setReplaceDuplicateSubscriptions(bool replace) {
     replaceDuplicateSubscriptions_ = replace;
   }
+
+  // Ready when every pending LargestPromise completes, after which largest()
+  // includes their values. Empty when no promise is pending.
+  std::optional<folly::SemiFuture<folly::Unit>> largestReady();
 
   struct SubgroupIdentifier {
     uint64_t group;
@@ -130,6 +180,8 @@ class MoQForwarder : public TrackConsumer {
     // Deprecated: setExtensions now internally resolves group order
     void setPublisherGroupOrder(GroupOrder pubGroupOrder);
 
+    // Sets the Largest that SUBSCRIBE_OK reports, and resolves a Next Object or
+    // relative start against it again. Once per subscription, before the OK.
     void updateLargest(AbsoluteLocation largest);
 
     // Deprecated: track properties are now carried in extensions
@@ -151,7 +203,15 @@ class MoQForwarder : public TrackConsumer {
     void requestFill(
         RequestID fillRequestID,
         const FillParameters& fill,
-        std::optional<AbsoluteLocation> largest);
+        std::optional<AbsoluteLocation> largest) {
+      requestFill(fillRequestID, fill, largest, filter, priority);
+    }
+    void requestFill(
+        RequestID fillRequestID,
+        const FillParameters& fill,
+        std::optional<AbsoluteLocation> largest,
+        const LocationFilter& fillFilter,
+        uint8_t fillPriority);
 
     void unsubscribe(
         ResetStreamErrorCode /*code*/ =
@@ -174,7 +234,7 @@ class MoQForwarder : public TrackConsumer {
     RequestID requestID;
     SubscribeRange range;
     // What a fill inherits from the subscription.
-    LocationFilter filter{LocationFilter::nextObject()};
+    LocationFilter filter{LocationFilter::none()};
     uint8_t priority{kDefaultPriority};
     std::optional<GroupOrder> groupOrder;
     TrackRequestParameters params{FrameType::SUBSCRIBE};
@@ -192,7 +252,12 @@ class MoQForwarder : public TrackConsumer {
     // Largest as of the last Forward State 0 -> 1 transition. A joining FETCH
     // ends here so that it meets the subscription without a gap or overlap.
     std::optional<AbsoluteLocation> joiningLocation;
+    bool passive{false};
+    bool pinned{false};
     bool receivedPublishDone_{false};
+    bool isPinned() const {
+      return pinned;
+    }
 
     void detach() {
       forwarder = nullptr;
@@ -200,9 +265,12 @@ class MoQForwarder : public TrackConsumer {
 
    private:
     // Updates shouldForward and keeps forwardingSubscribers_ in sync,
-    // firing forwardChanged when the count crosses zero.  Shared by
-    // onPublishOk and requestUpdate.
+    // firing forwardChanged when the count crosses zero or after a refusal.
+    // Shared by onPublishOk and requestUpdate.
     void updateForwardState(bool newForward);
+
+    // Resolves a Next Object or relative start against `largest`.
+    void resolveStart(std::optional<AbsoluteLocation> largest);
   };
 
   using SubscriberMap = folly::
@@ -227,6 +295,15 @@ class MoQForwarder : public TrackConsumer {
   std::shared_ptr<MoQForwarder::Subscriber> addSubscriber(
       SessionId sessionId,
       bool forward);
+
+  // A passive subscriber receives objects but does not count toward
+  // forwardChanged or onEmpty. A subscriber without a session takes its id
+  // from MoQSession::makeSessionId().
+  std::shared_ptr<MoQForwarder::Subscriber> addSubscriber(
+      SessionId sessionId,
+      bool forward,
+      std::shared_ptr<TrackConsumer> consumer,
+      bool passive = false);
 
   folly::Expected<SubscribeRange, FetchError> resolveJoiningFetch(
       SessionId sessionId,
@@ -409,10 +486,25 @@ class MoQForwarder : public TrackConsumer {
 
   void addForwardingSubscriber();
 
+  // Fires forwardChanged(true) after a refusal without a count change.
+  void renewForwarding();
+
   void removeForwardingSubscriber();
 
   uint64_t numForwardingSubscribers() const {
     return forwardingSubscribers_;
+  }
+
+  size_t subscriberCount() const {
+    return subscribers_.size();
+  }
+
+  uint64_t totalGroupsReceived() const {
+    return totalGroupsReceived_;
+  }
+
+  uint64_t totalObjectsReceived() const {
+    return totalObjectsReceived_;
   }
 
  private:
@@ -431,6 +523,10 @@ class MoQForwarder : public TrackConsumer {
   void checkAndFireOnEmpty();
 
   void drainSubscribers(const PublishDone& pubDone);
+
+  void fireForwardChanged(bool forward);
+
+  void applyFulfilledLargest();
 
   // onEmpty may destroy this forwarder, so a live OnEmptyGuard defers it until
   // iteration unwinds; the outermost guard re-checks emptiness and fires once.
@@ -486,12 +582,30 @@ class MoQForwarder : public TrackConsumer {
       subgroups_;
   GroupOrder groupOrder_{GroupOrder::OldestFirst};
   std::optional<AbsoluteLocation> largest_;
+  // Removed once applied to largest_.
+  std::vector<std::shared_ptr<LargestPromise::State>> pendingLargest_;
   Extensions extensions_;
   // The NEW_GROUP_REQUEST value most recently forwarded upstream; cleared when
   // the upstream Largest Group advances (indicating the request was fulfilled).
   std::optional<uint64_t> outstandingNewGroupRequest_{};
   std::shared_ptr<Callback> callback_;
+  // Increments totalObjectsReceived_ and, when the group changes,
+  // totalGroupsReceived_.  Call once per incoming object regardless of delivery
+  // mode (subgroup stream, objectStream, datagram).
+  void countReceivedObject(uint64_t groupID);
+
   uint64_t forwardingSubscribers_{0};
+  // True from refusing a subgroup to the publisher until the next
+  // forwardChanged(true).
+  bool refusedUpstream_{false};
+  uint32_t passiveCount_{0};
+  uint64_t totalGroupsReceived_{0};
+  uint64_t totalObjectsReceived_{0};
+  // NOTE: counts distinct group transitions, not distinct group IDs.
+  // If subgroups for a group arrive interleaved with another group (e.g. under
+  // NewestFirst delivery or due to retransmission), a group may be counted more
+  // than once.  This is a best-effort counter for diagnostics only.
+  uint64_t lastGroupSeen_{std::numeric_limits<uint64_t>::max()};
   bool draining_{false};
   bool deferPublishDone_{false};
   bool replaceDuplicateSubscriptions_{false};
