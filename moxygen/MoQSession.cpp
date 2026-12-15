@@ -2772,6 +2772,7 @@ class MoQSession::SubscribeTrackReceiveState
       : TrackReceiveStateBase(std::move(fullTrackName), requestID),
         callback_(std::move(callback)),
         publish_(publish),
+        awaitingReply_(publish),
         session_(session),
         alias_(alias) {}
 
@@ -2781,6 +2782,23 @@ class MoQSession::SubscribeTrackReceiveState
 
   bool isPublish() {
     return publish_;
+  }
+
+  bool awaitingReply() const {
+    return awaitingReply_;
+  }
+  void publishReplyAccepted(std::shared_ptr<TrackConsumer> consumer) {
+    callback_ = std::move(consumer);
+    awaitingReply_ = false;
+    callback_->setTrackAlias(alias_);
+    session_->deliverBufferedData(alias_);
+    if (auto publishDone = takeHeldPublishDone()) {
+      processPublishDone(
+          std::move(*publishDone), pendingPublishDoneSynthesized_);
+    }
+  }
+  std::optional<PublishDone> takeHeldPublishDone() {
+    return std::exchange(pendingPublishDone_, std::nullopt);
   }
 
   folly::coro::Future<SubscribeResult> subscribeFuture() {
@@ -2816,8 +2834,10 @@ class MoQSession::SubscribeTrackReceiveState
     cancelSource_.requestCancellation();
     // Cancel stream count timer if waiting for pending streams
     cancelStreamCountTimeout();
-    // Clear pending subscribe done since we're unsubscribing
-    pendingPublishDone_.reset();
+    // The PUBLISH reply handler gives a held PUBLISH_DONE to the consumer.
+    if (!awaitingReply_) {
+      pendingPublishDone_.reset();
+    }
   }
 
   // Returns false if the subscribe was already cancelled.
@@ -2830,6 +2850,9 @@ class MoQSession::SubscribeTrackReceiveState
 
   void subscribeError(SubscribeError subErr) {
     XLOG(DBG1) << __func__ << " trackReceiveState=" << this;
+    if (awaitingReply_) {
+      return;
+    }
     if (!publish_ && !subscribePromise_.isFulfilled()) {
       subErr.requestID = requestID_;
       subscribePromise_.setValue(folly::makeUnexpected(std::move(subErr)));
@@ -2863,7 +2886,7 @@ class MoQSession::SubscribeTrackReceiveState
   // close replaces it with SESSION_CLOSED.
   void processPublishDone(PublishDone pubDone, bool synthesized) {
     XLOG(DBG1) << __func__ << " trackReceiveState=" << this;
-    if (!callback_) {
+    if (!callback_ && !awaitingReply_) {
       XLOG(DBG0)
           << "processPublishDone: No callback (unsubscribed); removing state alias="
           << alias_ << " requestID=" << requestID_;
@@ -2881,6 +2904,9 @@ class MoQSession::SubscribeTrackReceiveState
 
     pendingPublishDone_ = std::move(pubDone);
     pendingPublishDoneSynthesized_ = synthesized;
+    if (awaitingReply_) {
+      return;
+    }
     if (pendingPublishDone_->streamCount > streamCount_) {
       // Still waiting for streams - schedule timeout
       XLOG(DBG0) << "Waiting for streams in flight, have=" << streamCount_
@@ -2979,6 +3005,9 @@ class MoQSession::SubscribeTrackReceiveState
 
   // Indicates whether receiveState is for Publish
   bool publish_;
+  // A PUBLISH from the peer starts without a consumer. The state holds a
+  // PUBLISH_DONE that arrives before the consumer is attached.
+  bool awaitingReply_;
 
   // Publisher priority from SUBSCRIBE_OK or PUBLISH parameter
   // Stored as optional; if not set from SUBSCRIBE_OK, defaults to
@@ -3529,8 +3558,8 @@ void MoQSession::cleanup() {
       control->disarmOnPeerTermination();
     }
     // For pending subscribe, delivers subscribeError
-    // For established subscriptions or pending publish, delivers publishDone
-    // which can erase from subTracks_.
+    // For established subscriptions or a PUBLISH with a consumer, delivers
+    // publishDone, which can erase from subTracks_.
     sub->subscribeError({/*TrackReceiveState fills in subId*/ 0,
                          SubscribeErrorCode::INTERNAL_ERROR,
                          "session closed"});
@@ -4822,7 +4851,9 @@ MoQSession::SendRequestResult MoQSession::sendRequest(
 std::shared_ptr<MoQSession::SubscribeTrackReceiveState>
 MoQSession::getSubscribeTrackReceiveState(TrackAlias trackAlias) {
   auto trackIt = subTracks_.find(trackAlias);
-  if (trackIt == subTracks_.end()) {
+  // Treat a PUBLISH that awaits its reply as an unknown alias, so that its
+  // data is buffered.
+  if (trackIt == subTracks_.end() || trackIt->second->awaitingReply()) {
     XLOG(DBG1) << "No subscription state for track alias=" << trackAlias
                << " sess=" << this;
     return nullptr;
@@ -4847,7 +4878,7 @@ MoQSession::resolveJoiningFetch(
       }
     }
     for (const auto& [alias, state] : subTracks_) {
-      if (state->fullTrackName() == fullTrackName) {
+      if (!state->awaitingReply() && state->fullTrackName() == fullTrackName) {
         joining.joiningRequestID = state->getRequestID();
         return state;
       }
@@ -6326,6 +6357,10 @@ class MoQSession::ReceiverSubscriptionHandle
     setRequestUpdateState(RequestUpdateState::REJECTED);
   }
 
+  bool unsubscribed() const {
+    return !session_;
+  }
+
   folly::coro::Task<SubscriptionHandle::RequestUpdateResult> requestUpdate(
       RequestUpdate requestUpdate) override {
     auto session = session_;
@@ -6495,66 +6530,66 @@ void MoQSession::onPublishImpl(
     return;
   }
 
+  auto requestID = publish.requestID;
+  auto alias = publish.trackAlias;
+  auto receiveState = std::make_shared<SubscribeTrackReceiveState>(
+      publish.fullTrackName, requestID, nullptr, this, alias, true);
+  if (!subTracks_.try_emplace(alias, receiveState).second) {
+    XLOG(ERR) << "TrackAlias already in use alias=" << alias
+              << " sess=" << this;
+    close(SessionCloseErrorCode::DUPLICATE_TRACK_ALIAS);
+    return;
+  }
+  reqIdToTrackAlias_.emplace(requestID, alias);
+  applyResolvedPublisherPriority(
+      getPublisherPriorityProperty(publish.extensions, publish.params),
+      receiveState);
+
   auto publishHandle = std::make_shared<ReceiverSubscriptionHandle>(
       SubscribeOk{publish.requestID},
       publish.trackAlias,
       shared_from_this(),
       std::move(control),
       /*waitForPublishOk=*/true);
+  receiveState->setTrackStats(publishHandle->trackStats());
 
   // Use single coroutine pattern like working onPublishNamespace
-  auto requestID = publish.requestID;
   spawnInboundHandler(
       requestID,
       handlePublish(
           std::move(publish),
           std::move(publishHandle),
-          std::move(replyContext)));
-}
-
-bool MoQSession::installPublishReceiveState(
-    const FullTrackName& fullTrackName,
-    RequestID requestID,
-    TrackAlias alias,
-    std::optional<uint64_t> publisherPriority,
-    const std::shared_ptr<TrackConsumer>& consumer,
-    std::shared_ptr<MoQTrackStats> trackStats) {
-  auto trackReceiveState = std::make_shared<SubscribeTrackReceiveState>(
-      fullTrackName, requestID, consumer, this, alias, true);
-  trackReceiveState->setTrackStats(std::move(trackStats));
-  auto emplaceRes = subTracks_.try_emplace(alias, trackReceiveState);
-  if (!emplaceRes.second) {
-    XLOG(ERR) << "TrackAlias already in use alias=" << alias
-              << " sess=" << this;
-    return false;
-  }
-  reqIdToTrackAlias_.emplace(requestID, alias);
-  applyResolvedPublisherPriority(publisherPriority, trackReceiveState);
-  consumer->setTrackAlias(alias);
-  deliverBufferedData(alias);
-  return true;
+          std::move(replyContext),
+          std::move(receiveState)));
 }
 
 folly::coro::Task<void> MoQSession::handlePublish(
     PublishRequest publish,
     std::shared_ptr<ReceiverSubscriptionHandle> publishHandle,
-    std::shared_ptr<ReplyContext> replyContext) {
+    std::shared_ptr<ReplyContext> replyContext,
+    std::shared_ptr<SubscribeTrackReceiveState> receiveState) {
   co_await folly::coro::co_safe_point;
   folly::RequestContextScopeGuard guard;
   setRequestSession();
   auto publishResponseGuard =
       folly::makeGuard([publishHandle] { publishHandle->publishFailed(); });
-  // Read what we need before publish is moved; copying Extensions clones IOBufs
   auto requestID = publish.requestID;
-  auto alias = publish.trackAlias;
-  auto ftn = publish.fullTrackName;
-  auto publisherPriority =
-      getPublisherPriorityProperty(publish.extensions, publish.params);
 
   // PubError if error occurs
   auto publishErr =
       PublishError{requestID, PublishErrorCode::INTERNAL_ERROR, ""};
   auto token = co_await folly::coro::co_current_cancellation_token;
+  // A held PUBLISH_DONE from the publisher replaces the local status.
+  auto endConsumer = [receiveState, requestID](
+                         const std::shared_ptr<TrackConsumer>& consumer,
+                         PublishDoneStatusCode statusCode,
+                         std::string reason) {
+    if (consumer) {
+      consumer->publishDone(receiveState->takeHeldPublishDone().value_or(
+          PublishDone{requestID, statusCode, 0, std::move(reason)}));
+    }
+  };
+  std::shared_ptr<TrackConsumer> failedReplyConsumer;
 
   // The application can clear the handler while this request is queued.
   if (!subscribeHandler_) {
@@ -6577,42 +6612,36 @@ folly::coro::Task<void> MoQSession::handlePublish(
       // Extract the initiator and process reply with co_await
       auto& initiator = publishResult.value();
       // A ready consumer takes objects before the reply arrives.
-      if (initiator.consumerReady &&
-          !installPublishReceiveState(
-              ftn,
-              requestID,
-              alias,
-              publisherPriority,
-              initiator.consumer,
-              publishHandle->trackStats())) {
-        close(SessionCloseErrorCode::DUPLICATE_TRACK_ALIAS);
-        co_return;
+      if (initiator.consumerReady) {
+        receiveState->publishReplyAccepted(initiator.consumer);
       }
       // Process the async reply - this is the only async part
       auto replyResult =
           co_await folly::coro::co_awaitTry(std::move(initiator.reply));
+      bool appError = replyResult.hasValue() && replyResult->hasError();
       if (token.isCancellationRequested()) {
+        // This branch reads only coroutine state, since the session can be
+        // gone. An unsubscribe suppresses publishDone, before or after a close.
+        if (!initiator.consumerReady && !appError &&
+            !publishHandle->unsubscribed()) {
+          endConsumer(
+              initiator.consumer,
+              PublishDoneStatusCode::SESSION_CLOSED,
+              "session closed");
+        }
         co_return;
       }
       if (replyResult.hasException()) {
         XLOG(ERR) << "Exception in publish reply ex="
                   << replyResult.exception().what().toStdString();
         publishErr.reasonPhrase = replyResult.exception().what().toStdString();
-      } else if (replyResult->hasError()) {
+        if (!initiator.consumerReady) {
+          failedReplyConsumer = initiator.consumer;
+        }
+      } else if (appError) {
         publishErr.errorCode = replyResult->error().errorCode;
         publishErr.reasonPhrase = replyResult->error().reasonPhrase;
       } else {
-        if (!initiator.consumerReady &&
-            !installPublishReceiveState(
-                ftn,
-                requestID,
-                alias,
-                publisherPriority,
-                initiator.consumer,
-                publishHandle->trackStats())) {
-          close(SessionCloseErrorCode::DUPLICATE_TRACK_ALIAS);
-          co_return;
-        }
         // Ensure the PublishOk we send back corresponds to the inbound
         // publish request (requestID), not the republish's requestID.
         auto pubOk = replyResult->value();
@@ -6620,6 +6649,9 @@ folly::coro::Task<void> MoQSession::handlePublish(
         publishOk(pubOk, *replyContext);
         publishHandle->publishOkSent();
         publishResponseGuard.dismiss();
+        if (!initiator.consumerReady) {
+          receiveState->publishReplyAccepted(initiator.consumer);
+        }
         co_return;
       }
     }
@@ -6628,6 +6660,10 @@ folly::coro::Task<void> MoQSession::handlePublish(
     publishErr.reasonPhrase = ex.what();
   }
   publishError(publishErr, *replyContext);
+  endConsumer(
+      failedReplyConsumer,
+      PublishDoneStatusCode::INTERNAL_ERROR,
+      publishErr.reasonPhrase);
 }
 
 void MoQSession::onPublishDone(PublishDone publishDone) {
@@ -7798,11 +7834,11 @@ void MoQSession::publishError(
       subscriberStatsCallback_, onPublishError, publishError.errorCode);
   auto res = replyContext.writer().writeRequestError(
       replyContext.writeBuf(), publishError, FrameType::PUBLISH_ERROR);
-  if (!res) {
+  if (res) {
+    replyContext.flushFinal();
+  } else {
     XLOG(ERR) << "writePublishError failed sess=" << this;
-    return;
   }
-  replyContext.flushFinal();
 
   auto aliasRes = reqIdToTrackAlias_.find(publishError.requestID);
   if (aliasRes == reqIdToTrackAlias_.end()) {
@@ -8107,12 +8143,20 @@ void MoQSession::unsubscribe(
   MOQ_SUBSCRIBER_STATS(subscriberStatsCallback_, onUnsubscribe);
   auto trackAliasIt = reqIdToTrackAlias_.find(unsubscribe.requestID);
   if (trackAliasIt == reqIdToTrackAlias_.end()) {
-    // An inbound PUBLISH whose reply is pending has no receive state yet.
-    if (!cancelInboundRequest(unsubscribe.requestID)) {
-      XLOG(ERR) << "No matching subscribe ID=" << unsubscribe.requestID
-                << " sess=" << this;
-      return;
-    }
+    XLOG(ERR) << "No matching subscribe ID=" << unsubscribe.requestID
+              << " sess=" << this;
+    return;
+  }
+  auto trackIt = subTracks_.find(trackAliasIt->second);
+  if (trackIt == subTracks_.end()) {
+    // unknown
+    XLOG(ERR) << "No matching subscribe ID=" << unsubscribe.requestID
+              << " sess=" << this;
+    return;
+  }
+  if (trackIt->second->awaitingReply()) {
+    cancelInboundRequest(unsubscribe.requestID);
+    removeSubscriptionState(trackAliasIt->second, unsubscribe.requestID);
     // Before draft 18 an UNSUBSCRIBE is not a reply to the peer's PUBLISH.
     if (control && getDraftMajorVersion(negotiatedVersion_) >= 18) {
       control->cancel(unsubscribe.errorCode);
@@ -8124,13 +8168,6 @@ void MoQSession::unsubscribe(
               "Unsubscribed before reply"},
           *controlStreamReplyContext());
     }
-    return;
-  }
-  auto trackIt = subTracks_.find(trackAliasIt->second);
-  if (trackIt == subTracks_.end()) {
-    // unknown
-    XLOG(ERR) << "No matching subscribe ID=" << unsubscribe.requestID
-              << " sess=" << this;
     return;
   }
   // no more callbacks after unsubscribe
