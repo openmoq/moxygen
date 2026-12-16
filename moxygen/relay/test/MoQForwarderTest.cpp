@@ -3256,6 +3256,33 @@ TEST_F(MoQForwarderResumeTest, ResumeAfterEarlyObjectEndsAtIt) {
   EXPECT_EQ(okLargest(*std::move(second).get()), (AbsoluteLocation{12, 3}));
 }
 
+// Test: a REQUEST_UPDATE_OK without a forward change still carries the
+// Largest Object, for a filter change and for a paused subscriber.
+TEST_F(MoQForwarderTest, RequestUpdateOkAlwaysCarriesLargest) {
+  auto forwarder = std::make_shared<MoQForwarder>(
+      kFwdTestTrackName, AbsoluteLocation{10, 5});
+  auto subscriber =
+      addSubscriber(*forwarder, createMockSession(), createMockConsumer());
+  forwarder->updateLargest(11, 2);
+
+  RequestUpdate widen;
+  widen.requestID = RequestID(2);
+  widen.existingRequestID = RequestID(1);
+  widen.filter = LocationFilter::nextObject();
+  auto ok = folly::coro::blockingWait(subscriber->requestUpdate(widen));
+  ASSERT_TRUE(ok.hasValue());
+  EXPECT_EQ(okLargest(*ok), (AbsoluteLocation{11, 2}));
+
+  ASSERT_TRUE(applyForwardUpdate(subscriber, RequestID(3), false));
+  RequestUpdate priority;
+  priority.requestID = RequestID(4);
+  priority.existingRequestID = RequestID(1);
+  priority.priority = 7;
+  ok = folly::coro::blockingWait(subscriber->requestUpdate(priority));
+  ASSERT_TRUE(ok.hasValue());
+  EXPECT_EQ(okLargest(*ok), (AbsoluteLocation{11, 2}));
+}
+
 // Test: a callback that overrides only forwardChanged(fwd, forward) does not
 // make a resume wait.
 TEST_F(MoQForwarderTest, DefaultCallbackResumeDoesNotWait) {

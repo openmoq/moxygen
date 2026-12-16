@@ -1198,11 +1198,15 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
       resolveStart(largest);
     }
   }
-  if (requestUpdate.forward.has_value() && shouldForward && joiningLocation) {
-    // The end of the gap that the subscriber can now fetch.
+  // Every REQUEST_UPDATE_OK carries the Largest Object once the track has
+  // one. After a forward update it ends the gap the subscriber can fetch.
+  auto okLargest =
+      requestUpdate.forward.has_value() && shouldForward && joiningLocation
+      ? joiningLocation
+      : largest;
+  if (okLargest) {
     ok.requestSpecificParams.emplace_back(
-        folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT),
-        *joiningLocation);
+        folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT), *okLargest);
   }
   // After the wait, so a fill resolves against the source's Largest.
   if (requestUpdate.fill && forwarder) {
