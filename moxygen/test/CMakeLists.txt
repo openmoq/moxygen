@@ -115,6 +115,7 @@ moxygen_add_test(TARGET MoQSessionTests
     MoQSessionGroupRankTests.cpp
     MoQSessionMLogTests.cpp
     MoQSessionObjectDeliveryTests.cpp
+    MoQSessionPreSetupUniStreamTests.cpp
     MoQSessionPublishNamespaceTests.cpp
     MoQSessionPublishTests.cpp
     MoQSessionRequestUpdateTests.cpp
