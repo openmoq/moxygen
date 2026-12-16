@@ -70,6 +70,8 @@ inline int dispatchConnectionEvent(
     case picoquic_callback_close:
     case picoquic_callback_application_close:
     case picoquic_callback_stateless_reset:
+      // picoquic can report a second close, when it drops the connection.
+      picoquic_set_callback(cnx, nullptr, nullptr);
       ctx->magic = 0xDEADBEEF;
       delete ctx; // onConnectionClosed fires in ~PicoConnectionContext
       return 0;
