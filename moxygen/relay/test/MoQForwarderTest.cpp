@@ -3330,6 +3330,39 @@ TEST_F(MoQForwarderTest, RequestUpdateOkAlwaysCarriesLargest) {
   EXPECT_EQ(okLargest(*ok), (AbsoluteLocation{11, 2}));
 }
 
+// Test: a subscriber that starts forwarding while a pending Largest from
+// addPendingLargest is outstanding joins at the reply's Largest.
+TEST_F(MoQForwarderResumeTest, PendingLargestHoldsNewSubscriber) {
+  auto pending = forwarder_->addPendingLargest();
+  ASSERT_TRUE(forwarder_->largestReady().has_value());
+  auto ok = startForwardUpdate(subscriber_, RequestID(2), true);
+  ASSERT_EQ(callback_->promises.size(), 1);
+  callback_->promises[0].complete(std::nullopt);
+  executor_.drain();
+  EXPECT_FALSE(ok.isReady());
+
+  pending.complete(AbsoluteLocation{12, 2});
+  executor_.drain();
+  ASSERT_TRUE(ok.isReady());
+  EXPECT_EQ(okLargest(*std::move(ok).get()), (AbsoluteLocation{12, 2}));
+  EXPECT_EQ(forwarder_->largest(), (AbsoluteLocation{12, 2}));
+  EXPECT_EQ(subscriber_->joiningLocation, (AbsoluteLocation{12, 2}));
+}
+
+// Test: destroying a pending Largest releases its waiters.
+TEST_F(MoQForwarderResumeTest, DroppedPendingLargestReleasesWaiters) {
+  auto ready = [&] {
+    auto pending = forwarder_->addPendingLargest();
+    return forwarder_->largestReady();
+  }();
+  ASSERT_TRUE(ready.has_value());
+  auto released = std::move(*ready).via(&executor_);
+  executor_.drain();
+  EXPECT_TRUE(released.isReady());
+  EXPECT_FALSE(forwarder_->largestReady().has_value());
+  EXPECT_EQ(forwarder_->largest(), (AbsoluteLocation{10, 5}));
+}
+
 // Test: a callback that overrides only forwardChanged(fwd, forward) does not
 // make a resume wait.
 TEST_F(MoQForwarderTest, DefaultCallbackResumeDoesNotWait) {
