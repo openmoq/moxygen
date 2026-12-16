@@ -2907,11 +2907,12 @@ TEST_F(MoQForwarderResumeTest, FillKeepsFilterFromItsUpdate) {
           .start();
   executor_.drain();
   EXPECT_FALSE(filled.isReady());
-  ASSERT_TRUE(replaced.isReady());
+  EXPECT_FALSE(replaced.isReady());
 
   callback_->promises[0].complete(AbsoluteLocation{12, 2});
   executor_.drain();
   ASSERT_TRUE(filled.isReady());
+  ASSERT_TRUE(replaced.isReady());
   ASSERT_EQ(callback_->fills.size(), 1);
   auto* range = std::get_if<StandaloneFetch>(&callback_->fills[0].args);
   ASSERT_NE(range, nullptr);
@@ -3361,6 +3362,31 @@ TEST_F(MoQForwarderResumeTest, DroppedPendingLargestReleasesWaiters) {
   EXPECT_TRUE(released.isReady());
   EXPECT_FALSE(forwarder_->largestReady().has_value());
   EXPECT_EQ(forwarder_->largest(), (AbsoluteLocation{10, 5}));
+}
+
+// Test: an absolute filter change waits for a pending Largest and reports it,
+// so a downstream relay that widens starts where this forwarder's source does.
+TEST_F(MoQForwarderTest, AbsoluteFilterUpdateWaitsForPendingLargest) {
+  auto forwarder = std::make_shared<MoQForwarder>(
+      kFwdTestTrackName, AbsoluteLocation{10, 5});
+  auto subscriber =
+      addSubscriber(*forwarder, createMockSession(), createMockConsumer());
+  auto pending = forwarder->addPendingLargest();
+
+  RequestUpdate widen;
+  widen.requestID = RequestID(2);
+  widen.existingRequestID = RequestID(0);
+  widen.filter = LocationFilter::absoluteStart({10, 6});
+  auto ok =
+      folly::coro::co_withExecutor(&executor_, subscriber->requestUpdate(widen))
+          .start();
+  executor_.drain();
+  EXPECT_FALSE(ok.isReady());
+
+  pending.complete(AbsoluteLocation{10, 8});
+  executor_.drain();
+  ASSERT_TRUE(ok.isReady());
+  EXPECT_EQ(okLargest(*std::move(ok).get()), (AbsoluteLocation{10, 8}));
 }
 
 // Test: a callback that overrides only forwardChanged(fwd, forward) does not
