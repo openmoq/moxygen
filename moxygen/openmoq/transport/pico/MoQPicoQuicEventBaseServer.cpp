@@ -72,6 +72,13 @@ void MoQPicoQuicEventBaseServer::startAcceptingPackets() {
   }
 }
 
+void MoQPicoQuicEventBaseServer::rejectNewConnections(bool reject) {
+  if (quic_) {
+    // picoquic refuses with CONNECTION_REFUSED at its connection limit.
+    picoquic_adjust_max_connections(quic_, reject ? 0 : kMaxConnections);
+  }
+}
+
 folly::SocketAddress MoQPicoQuicEventBaseServer::getAddress() const {
   // createQuicContext() can fail and leave the handler unset.
   return impl_->handler ? impl_->handler->boundAddress()

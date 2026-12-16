@@ -242,6 +242,15 @@ void MoQPicoQuicShardedServer::start(
              << " shard(s)" << (sharded ? " (SO_REUSEPORT)" : "");
 }
 
+void MoQPicoQuicShardedServer::rejectNewConnections(bool reject) {
+  for (auto& shard : shards_) {
+    // teardown() resets the server on this EventBase, after this task.
+    shard.evb->runInEventBaseThread([server = shard.server.get(), reject] {
+      server->rejectNewConnections(reject);
+    });
+  }
+}
+
 void MoQPicoQuicShardedServer::stop() {
   XCHECK(!isInWorkerPool())
       << "MoQPicoQuicShardedServer::stop must not be called from a shard's "
