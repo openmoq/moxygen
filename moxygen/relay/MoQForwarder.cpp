@@ -1177,9 +1177,8 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
   auto fillPriority = priority;
   // While a resume of this subscriber is pending, the gap ends at
   // joiningLocation once the replies are applied. Otherwise it ends at
-  // largest(). The OK's Largest, a fill and a relative filter resolve there.
-  bool resolvesLargest = requestUpdate.fill ||
-      (requestUpdate.filter && requestUpdate.filter->needsLargest());
+  // largest(). The OK's Largest, a fill and any filter change resolve there.
+  bool resolvesLargest = requestUpdate.fill || requestUpdate.filter;
   bool joining = shouldForward && awaitingResume;
   if (joining && (resolvesLargest || requestUpdate.forward.has_value())) {
     while (forwarder) {
