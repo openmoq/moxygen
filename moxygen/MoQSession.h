@@ -124,7 +124,7 @@ class MoQSession : public Subscriber,
   struct MoQSessionRequestData : public folly::RequestData {
     explicit MoQSessionRequestData(std::shared_ptr<MoQSession> s)
         : session(std::move(s)) {}
-    bool hasCallback() override {
+    bool hasCallback() noexcept override {
       return false;
     }
     std::shared_ptr<MoQSession> session;
@@ -840,6 +840,7 @@ class MoQSession : public Subscriber,
   // Serves a subscription's fill below draft 22, as a standalone FETCH for an
   // absolute range and a Joining FETCH otherwise.
   folly::coro::Task<void> sendFetchForFill(
+      std::shared_ptr<MoQSession> session,
       RequestID subscribeID,
       SubscribeRequest sub,
       std::shared_ptr<FetchConsumer> consumer);
@@ -995,8 +996,30 @@ class MoQSession : public Subscriber,
       std::shared_ptr<MoQSession> session,
       ReadHandleRef readHandle);
 
+  std::shared_ptr<BidiStreamControl> makeBidiStreamControl(
+      proxygen::WebTransport::StreamWriteHandle* writeHandle,
+      bool finIsCancellation,
+      MoQFrameWriter writer);
+  // makeReplyContext for a non-null control, without its write-handle check.
+  std::shared_ptr<ReplyContext> makeBidiReplyContext(
+      std::shared_ptr<BidiStreamControl> control);
+
   class TrackPublisherImpl;
   class FetchPublisherImpl;
+
+  std::shared_ptr<TrackPublisherImpl> makeTrackPublisher(
+      const FullTrackName& fullTrackName,
+      RequestID requestID,
+      std::optional<TrackAlias> trackAlias,
+      Priority subPriority,
+      GroupOrder groupOrder,
+      bool forward,
+      std::optional<std::chrono::milliseconds> deliveryTimeout = std::nullopt);
+  std::shared_ptr<FetchPublisherImpl> makeFetchPublisher(
+      const FullTrackName& fullTrackName,
+      RequestID requestID,
+      Priority subPriority,
+      GroupOrder groupOrder);
 
   folly::coro::Task<void> handleTrackStatus(
       TrackStatus trackStatus,
@@ -1088,6 +1111,13 @@ class MoQSession : public Subscriber,
       PublishRequest publish,
       std::shared_ptr<ReceiverSubscriptionHandle> publishHandle,
       std::shared_ptr<ReplyContext> replyContext);
+  // publish: the peer PUBLISHed the track rather than this end SUBSCRIBing.
+  std::shared_ptr<SubscribeTrackReceiveState> makeSubscribeTrackReceiveState(
+      const FullTrackName& fullTrackName,
+      RequestID requestID,
+      std::shared_ptr<TrackConsumer> callback,
+      TrackAlias alias,
+      bool publish);
   // Returns false if the peer reused a live track alias.
   bool installPublishReceiveState(
       const FullTrackName& fullTrackName,
@@ -1215,7 +1245,7 @@ class MoQSession : public Subscriber,
       std::vector<FrameType> allowedFrames,
       std::optional<RequestID> requestID = std::nullopt,
       std::optional<FrameType> okType = std::nullopt,
-      std::deque<RequestID>* responseIDQueue = nullptr);
+      quic::CircularDeque<RequestID>* responseIDQueue = nullptr);
 
   // Core session state
   MoQControlCodec::Direction dir_;
@@ -1278,6 +1308,15 @@ class MoQSession : public Subscriber,
   void spawnInboundHandler(
       RequestID requestID,
       folly::coro::Task<void> handler);
+  // Starts task on the session executor under token. onDone runs when the task
+  // ends, however it ends.
+  void startDetached(
+      folly::CancellationToken token,
+      folly::coro::Task<void> task);
+  void startDetached(
+      folly::CancellationToken token,
+      folly::coro::Task<void> task,
+      folly::Function<void()> onDone);
   // Returns whether a handler was still running.
   bool cancelInboundRequest(RequestID requestID);
 
@@ -1386,6 +1425,34 @@ class MoQSession : public Subscriber,
   std::shared_ptr<Subscriber> subscribeHandler_;
   std::shared_ptr<Publisher> publishHandler_;
 
+  // The reply to a local PUBLISH, TRACK_STATUS or REQUEST_UPDATE. The pending
+  // entry owns the promise, so erasing it unanswered breaks the waiter; the
+  // reply travels through the shared result slot, which the waiter reads once
+  // the promise is fulfilled.
+  template <typename T>
+  struct LocalReply {
+    using Result = folly::Expected<T, RequestError>;
+
+    // Returns the reply and the future its waiter awaits.
+    static std::pair<LocalReply, folly::coro::Future<void>> make() {
+      auto [promise, future] = folly::coro::makePromiseContract<void>();
+      return {
+          LocalReply{
+              std::move(promise), std::make_shared<std::optional<Result>>()},
+          std::move(future)};
+    }
+
+    void setResult(Result value) {
+      if (!promise.isFulfilled()) {
+        *result = std::move(value);
+        promise.setValue();
+      }
+    }
+
+    folly::coro::Promise<void> promise;
+    std::shared_ptr<std::optional<Result>> result;
+  };
+
   // Consolidated pending request state using bespoke discriminated union
   class PendingRequestState {
    public:
@@ -1410,12 +1477,10 @@ class MoQSession : public Subscriber,
       ~Storage() {}
 
       std::shared_ptr<SubscribeTrackReceiveState> subscribeTrack_;
-      folly::coro::Promise<folly::Expected<PublishOk, PublishError>> publish_;
-      folly::coro::Promise<folly::Expected<TrackStatusOk, TrackStatusError>>
-          trackStatus_;
+      LocalReply<PublishOk> publish_;
+      LocalReply<TrackStatusOk> trackStatus_;
       std::shared_ptr<FetchTrackReceiveState> fetchTrack_;
-      folly::coro::Promise<folly::Expected<RequestOk, RequestError>>
-          requestUpdate_;
+      LocalReply<RequestOk> requestUpdate_;
     } storage_;
 
    public:
@@ -1429,20 +1494,18 @@ class MoQSession : public Subscriber,
     }
 
     static std::unique_ptr<PendingRequestState> makePublish(
-        folly::coro::Promise<folly::Expected<PublishOk, PublishError>>
-            promise) {
+        LocalReply<PublishOk> reply) {
       auto result = std::make_unique<PendingRequestState>();
       result->type_ = Type::PUBLISH;
-      new (&result->storage_.publish_) auto(std::move(promise));
+      new (&result->storage_.publish_) auto(std::move(reply));
       return result;
     }
 
     static std::unique_ptr<PendingRequestState> makeTrackStatus(
-        folly::coro::Promise<folly::Expected<TrackStatusOk, TrackStatusError>>
-            promise) {
+        LocalReply<TrackStatusOk> reply) {
       auto result = std::make_unique<PendingRequestState>();
       result->type_ = Type::TRACK_STATUS;
-      new (&result->storage_.trackStatus_) auto(std::move(promise));
+      new (&result->storage_.trackStatus_) auto(std::move(reply));
       return result;
     }
 
@@ -1455,11 +1518,10 @@ class MoQSession : public Subscriber,
     }
 
     static std::unique_ptr<PendingRequestState> makeRequestUpdate(
-        folly::coro::Promise<folly::Expected<RequestOk, RequestError>>
-            promise) {
+        LocalReply<RequestOk> reply) {
       auto result = std::make_unique<PendingRequestState>();
       result->type_ = Type::REQUEST_UPDATE;
-      new (&result->storage_.requestUpdate_) auto(std::move(promise));
+      new (&result->storage_.requestUpdate_) auto(std::move(reply));
       return result;
     }
 
@@ -1476,17 +1538,17 @@ class MoQSession : public Subscriber,
           storage_.subscribeTrack_.~shared_ptr();
           break;
         case Type::PUBLISH:
-          storage_.publish_.~Promise();
+          storage_.publish_.~LocalReply();
           break;
         case Type::TRACK_STATUS:
-          storage_.trackStatus_.~Promise();
+          storage_.trackStatus_.~LocalReply();
           break;
         case Type::FETCH:
           // If FETCH storage is added, destroy it here, e.g.:
           storage_.fetchTrack_.~shared_ptr<FetchTrackReceiveState>();
           break;
         case Type::REQUEST_UPDATE:
-          storage_.requestUpdate_.~Promise();
+          storage_.requestUpdate_.~LocalReply();
           break;
         case Type::PUBLISH_NAMESPACE:
         case Type::SUBSCRIBE_NAMESPACE:
@@ -1548,13 +1610,11 @@ class MoQSession : public Subscriber,
                                             : nullptr;
     }
 
-    folly::coro::Promise<folly::Expected<PublishOk, PublishError>>*
-    tryGetPublish() {
+    LocalReply<PublishOk>* tryGetPublish() {
       return type_ == Type::PUBLISH ? &storage_.publish_ : nullptr;
     }
 
-    folly::coro::Promise<folly::Expected<TrackStatusOk, TrackStatusError>>*
-    tryGetTrackStatus() {
+    LocalReply<TrackStatusOk>* tryGetTrackStatus() {
       return type_ == Type::TRACK_STATUS ? &storage_.trackStatus_ : nullptr;
     }
 
@@ -1562,8 +1622,7 @@ class MoQSession : public Subscriber,
       return type_ == Type::FETCH ? &storage_.fetchTrack_ : nullptr;
     }
 
-    folly::coro::Promise<folly::Expected<RequestOk, RequestError>>*
-    tryGetRequestUpdate() {
+    LocalReply<RequestOk>* tryGetRequestUpdate() {
       return type_ == Type::REQUEST_UPDATE ? &storage_.requestUpdate_ : nullptr;
     }
 
@@ -1662,6 +1721,13 @@ class MoQSession : public Subscriber,
   };
   using AliasWaiterList = folly::IntrusiveList<AliasWaiter, &AliasWaiter::hook>;
 
+  // A bidi stream that arrived before SETUP completed.  The waiting coroutine
+  // frame owns it, so any unwind deregisters it.
+  struct SetupWaiter {
+    TimedBaton baton;
+    folly::IntrusiveListHook hook;
+  };
+
   // Private implementation methods
   void initializeVersionState();
   // Returns false if an extension rejected the SETUPs and closed the session.
@@ -1673,14 +1739,18 @@ class MoQSession : public Subscriber,
   void onDrainTimerExpired(DrainTimeout drainTimeout);
   bool hasOpenRequests() const;
   bool egressIdle() const;
+  void addPublisher(
+      RequestID requestID,
+      std::shared_ptr<PublisherImpl> publisher);
 
   // Private session state
   folly::F14FastMap<RequestID, std::shared_ptr<PublisherImpl>, RequestID::hash>
       pubTracks_;
   folly::F14FastSet<FullTrackName, FullTrackName::hash> pendingPublishTracks_;
   folly::F14FastSet<FullTrackName, FullTrackName::hash> pendingSubscribeTracks_;
-  folly::F14FastMap<TrackAlias, std::vector<Payload>, TrackAlias::hash>
-      bufferedDatagrams_;
+  // Datagrams that arrived before their track alias was known. handleDatagram
+  // keeps at most kMaxBufferedTracks + 1 tracks.
+  std::vector<std::pair<TrackAlias, std::vector<Payload>>> bufferedDatagrams_;
   folly::F14FastMap<
       RequestID,
       std::vector<std::shared_ptr<JoiningDependency>>,
@@ -1714,10 +1784,9 @@ class MoQSession : public Subscriber,
       std::make_shared<MessageParameterExtensions>()};
   std::vector<std::shared_ptr<MoQExtension>> extensions_;
   bool setupComplete_{false};
+  folly::IntrusiveList<SetupWaiter, &SetupWaiter::hook> setupWaiters_;
   bool inClientSetup_{false};
   std::optional<Goaway> goawayAfterSetup_;
-  using SetupWaiters = folly::F14FastMap<uint64_t, folly::coro::Promise<void>>;
-  std::shared_ptr<SetupWaiters> setupWaiters_;
   bool peerControlStreamReceived_{false};
   struct BufferedUniStream {
     ReadHandleRef readHandle;

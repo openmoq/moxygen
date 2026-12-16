@@ -18,8 +18,8 @@ moxygen_add_library(moxygen_moq_types
     MoQTypes.cpp
   DEPS
     moxygen_moq_versions
-    Folly::folly_container_f14_hash
     Folly::folly_conv
+    Folly::folly_range
     Folly::folly_string
   EXPORTED_DEPS
     proxygen::proxygen_http_webtransport
@@ -76,6 +76,7 @@ moxygen_add_library(moxygen_moq_codec
     Folly::folly_logging_logging
   EXPORTED_DEPS
     moxygen_moq_framer
+    mvfst::mvfst_common_circular_deque
 )
 
 moxygen_add_library(moxygen_moq_location
@@ -94,13 +95,10 @@ moxygen_add_library(moxygen_moq
   DEPS
     moxygen_events_moq_delivery_timeout_manager
     moxygen_moq_location
-    mvfst::mvfst_common_circular_deque
     Folly::folly_chrono
     Folly::folly_concurrency_process_local_unique_id
     Folly::folly_coro_baton
     Folly::folly_coro_collect
-    Folly::folly_coro_detach_on_cancel
-    Folly::folly_coro_future_util
     Folly::folly_coro_shared_promise
     Folly::folly_random
     Folly::folly_utility
@@ -115,6 +113,7 @@ moxygen_add_library(moxygen_moq
     moxygen_stats_moq_stats
     moxygen_util_recent_group_window
     proxygen::proxygen_http_webtransport
+    mvfst::mvfst_common_circular_deque
     mvfst::mvfst_config
     mvfst::mvfst_priority_http_priority_queue
     Folly::folly_cancellation_token
@@ -356,7 +355,6 @@ moxygen_add_library(moxygen_moq_token_cache
   DEPS
     Folly::folly_logging_logging
   EXPORTED_DEPS
-    Folly::folly_container_f14_hash
     Folly::folly_expected
 )
 
