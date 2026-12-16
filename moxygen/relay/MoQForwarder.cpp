@@ -887,13 +887,16 @@ void MoQForwarder::renewForwarding() {
   }
 }
 
+MoQForwarder::LargestPromise MoQForwarder::addPendingLargest() {
+  auto state = std::make_shared<LargestPromise::State>();
+  pendingResumes_.push_back({.reply = state, .largestBeforeResume = largest_});
+  return LargestPromise(std::move(state));
+}
+
 void MoQForwarder::fireForwardChanged(bool forward) {
   LargestPromise largest;
   if (forward) {
-    auto state = std::make_shared<LargestPromise::State>();
-    pendingResumes_.push_back(
-        {.reply = state, .largestBeforeResume = largest_});
-    largest = LargestPromise(std::move(state));
+    largest = addPendingLargest();
   }
   callback_->forwardChanged(this, forward, std::move(largest));
 }
