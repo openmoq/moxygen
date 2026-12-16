@@ -9024,10 +9024,13 @@ folly::coro::Task<void> MoQSession::handlePreSetupUniStream(
     co_await std::move(loop);
   } else if (setupComplete_) {
     // Setup already completed while we were reading — dispatch directly
-    co_await dataStreamReadLoop(
+    // With GCC 11, a StreamData temporary inside the co_await expression
+    // corrupted its IOBuf, so the task is created first.
+    auto loop = dataStreamReadLoop(
         std::move(session),
         std::move(readHandle),
         proxygen::WebTransport::StreamData{readBuf.move(), fin});
+    co_await std::move(loop);
   } else {
     // Data stream arrived before setup - buffer it
     static constexpr size_t kMaxBufferedPreSetupUniStreams = 100;
