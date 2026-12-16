@@ -117,6 +117,10 @@ class MoQTestClient : public Subscriber,
 
   void setLogger(const std::shared_ptr<MLogger>& logger);
 
+  void setExpectFirstObjectSignal(bool expect) {
+    expectFirstObjectSignal_ = expect;
+  }
+
   // Validates this many whole groups, starting after the first group received,
   // and then unsubscribes. 0 validates the whole track.
   void setGroupsToValidate(uint64_t groups) {
@@ -172,6 +176,10 @@ class MoQTestClient : public Subscriber,
     // A joining subscription starts wherever the publisher had reached, which
     // the client only learns from the first object it delivers.
     bool seeded{true};
+    // The group of the first object an unseeded half delivered. A join can
+    // start partway through it, so a relay may open any of its subgroups
+    // partway.
+    std::optional<uint64_t> seededGroup;
   };
 
   // An ObjectReceiverCallback implementation that forwards calls to a
@@ -402,6 +410,10 @@ class MoQTestClient : public Subscriber,
 
   // Set when a delivery-semantics check fails; suppresses the final SUCCESS
   bool semanticsFailed_{false};
+
+  // Whether subgroups must say they begin with their first object, where the
+  // negotiated draft carries that signal.
+  bool expectFirstObjectSignal_{true};
 
   // Whether the run reached a FAILURE verdict, which decides whether shutdown
   // drains the session or closes it.

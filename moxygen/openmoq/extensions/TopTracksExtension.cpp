@@ -86,8 +86,7 @@ Parameter TopTracksExtension::encode(
       ? std::numeric_limits<uint64_t>::max()
       : quic::kEightByteLimit;
   folly::IOBufQueue encoded{folly::IOBufQueue::cacheChainLength()};
-  MoQFrameWriter writer;
-  writer.initializeVersion(version);
+  MoQFrameWriter writer(version);
   size_t size = 0;
   bool error = false;
   writer.writeVarint(

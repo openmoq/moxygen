@@ -131,16 +131,14 @@ class TopTracksFramerTest : public testing::TestWithParam<uint64_t> {
 
   MoQFrameWriter writer(
       std::shared_ptr<const MessageParameterExtensions> extensions) {
-    MoQFrameWriter writer;
-    writer.initializeVersion(GetParam());
+    MoQFrameWriter writer(GetParam());
     writer.setMessageParameterExtensions(std::move(extensions));
     return writer;
   }
 
   MoQFrameParser parser(
       std::shared_ptr<const MessageParameterExtensions> extensions) {
-    MoQFrameParser parser;
-    parser.initializeVersion(GetParam());
+    MoQFrameParser parser(GetParam());
     parser.setMessageParameterExtensions(std::move(extensions));
     return parser;
   }

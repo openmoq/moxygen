@@ -887,8 +887,16 @@ void MoQTestClient::validateSubgroupHeader(
   }
 
   // Every subgroup the test server opens starts at its own first object, but
-  // the draft only carries that signal from 18 onwards.
-  if (draftMajorVersion() >= 18 && !options.beginsWithFirstObject) {
+  // the draft only carries that signal from 18 onwards, and a run whose
+  // publisher speaks an older draft switches the check off. The subgroups of
+  // the group a join started in need not say so, because a relay opens each of
+  // them at the first object it forwards.
+  if (firstObjectSignalMissing(
+          draftMajorVersion(),
+          expectFirstObjectSignal_,
+          options,
+          groupID,
+          state.seededGroup)) {
     recordSemanticsFailure(
         folly::to<std::string>(
             "Missing Begins With First Object Signal for group=",
@@ -1414,6 +1422,7 @@ void MoQTestClient::seedCursor(
     const ObjectHeader& header) {
   state.seeded = true;
   state.expectedGroup = header.group;
+  state.seededGroup = header.group;
   if (params_.forwardingPreference ==
       ForwardingPreference::TWO_SUBGROUPS_PER_GROUP) {
     state.subgroupToExpectedObjId[header.id % 2] = header.id;

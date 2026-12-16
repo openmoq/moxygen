@@ -84,6 +84,11 @@ class MockLaneManagerStats : public LaneManagerStatsCallback {
   MOCK_METHOD(void, onSwitchCommitted, (), (noexcept, override));
   MOCK_METHOD(
       void,
+      onHardSwitchCommitted,
+      (uint64_t, std::optional<uint64_t>, std::chrono::milliseconds),
+      (noexcept, override));
+  MOCK_METHOD(
+      void,
       onSwitchCancelled,
       (SwitchCancelReason),
       (noexcept, override));
@@ -971,6 +976,19 @@ TEST_F(
 TEST_F(
     LaneManagerCatalogAdditionsTest,
     MissingInitialCohortReselectsBeforeAnyData) {
+  size_t observedStarts = 0;
+  LaneManagerAbrOptions abr;
+  abr.onStartupObserved = [&](const StartupObservation& observation) {
+    ++observedStarts;
+    EXPECT_EQ(observation.requestID, RequestID(1));
+    EXPECT_EQ(observation.track, (FullTrackName{kBroadcast, "r--abr"}));
+    EXPECT_EQ(observation.lane.trackName, "video2");
+    EXPECT_EQ(observation.lane.bitrateBps, 900000);
+    EXPECT_EQ(observation.lane.codec, "hvc1");
+    EXPECT_TRUE(sent_.empty());
+  };
+  manager_ =
+      std::make_shared<MoQLaneManager>(proxy_, kBroadcast, kMaxWait, abr);
   holdInitialCandidates();
   EXPECT_CALL(*proxy_, subscribe(_, _)).Times(4);
   EXPECT_CALL(*client_, publishDone(_)).Times(0);
@@ -985,6 +1003,7 @@ TEST_F(
           5s));
 
   ASSERT_TRUE(video.hasValue());
+  EXPECT_EQ(observedStarts, 1);
   EXPECT_TRUE(sent_.empty());
   EXPECT_EQ(pendingInitial_->state(), ManagedSubscription::State::Stopped);
   EXPECT_EQ(retryingInitial_->state(), ManagedSubscription::State::Stopped);
@@ -1298,6 +1317,18 @@ TEST_F(
 TEST_F(
     LaneManagerCatalogAdditionsTest,
     LostRetiredSourceWaitsForAReadyCompatibleAdvertisedLane) {
+  size_t observedPreparations = 0;
+  LaneManagerAbrOptions abr;
+  abr.onSwitchObserved = [&](const SwitchObservation& observation) {
+    if (observation.outcome.kind == Kind::Prepared) {
+      ++observedPreparations;
+      EXPECT_EQ(observation.outcome.fromLane, "video0");
+      EXPECT_EQ(observation.fromLaneBitrateBps, 300000);
+      EXPECT_EQ(observation.targetLaneBitrateBps, 600000);
+    }
+  };
+  manager_ =
+      std::make_shared<MoQLaneManager>(proxy_, kBroadcast, kMaxWait, abr);
   servedCatalog_ = kAddedLaneCatalog;
   EXPECT_CALL(*proxy_, subscribe(_, _)).Times(5);
   auto video = subscribe(Role::Video);
@@ -1356,6 +1387,7 @@ TEST_F(
       (std::vector<Sent>{
           {6, "video0", "v0"}, {7, "video0", "v0"}, {8, "video1", "v1"}}));
   EXPECT_EQ(outcomes_, (std::vector<Kind>{Kind::Prepared, Kind::Committed}));
+  EXPECT_EQ(observedPreparations, 1);
   EXPECT_EQ(subscribeAttempts_.at("video0"), 1);
   EXPECT_EQ(subscribeAttempts_.at("video1"), 2);
   EXPECT_EQ(subscribeAttempts_.at("video2"), 1);
@@ -1687,11 +1719,14 @@ TEST_F(LaneManagerTest, VirtualVideoTrackUsesTheOriginNamespace) {
   abr.immutableCatalog = true;
   MoQLaneRouter::RoutingOptions routing;
   routing.virtualVideoTrack = video;
-  routing.policyFactory = [this, video](const FullTrackName& track, Role role) {
-    EXPECT_EQ(track, video);
-    EXPECT_EQ(role, Role::Video);
-    return policy_;
-  };
+  routing.policyFactory =
+      [this, video](
+          const FullTrackName& track, RequestID requestID, Role role) {
+        EXPECT_EQ(track, video);
+        EXPECT_EQ(requestID, RequestID(7));
+        EXPECT_EQ(role, Role::Video);
+        return policy_;
+      };
   routing.originNamespace = [origin](const TrackNamespace& ns) {
     return ns == kBroadcast ? origin : ns;
   };
@@ -1771,7 +1806,9 @@ TEST_F(LaneManagerTest, UnconfiguredVideoTrackGoesToTheProxy) {
 TEST_F(LaneManagerTest, HooksSeeTheStartAndEachOutcome) {
   servedCatalog_ = kBitrateCatalog;
   std::vector<Kind> hookOutcomes;
+  std::vector<Kind> observations;
   size_t starts = 0;
+  size_t observedStarts = 0;
   size_t closes = 0;
   LaneManagerAbrOptions abr;
   auto stats = std::make_shared<NiceMock<MockLaneManagerStats>>();
@@ -1780,6 +1817,7 @@ TEST_F(LaneManagerTest, HooksSeeTheStartAndEachOutcome) {
   EXPECT_CALL(*stats, onVirtualStarted()).Times(1);
   EXPECT_CALL(*stats, onVirtualClosed()).Times(1);
   EXPECT_CALL(*stats, onStartupFailed()).Times(1);
+  EXPECT_CALL(*stats, onHardSwitchCommitted(_, _, _)).Times(0);
   std::vector<Kind> measured;
   EXPECT_CALL(*stats, onSwitchPrepared()).WillRepeatedly([&] {
     measured.push_back(Kind::Prepared);
@@ -1790,9 +1828,47 @@ TEST_F(LaneManagerTest, HooksSeeTheStartAndEachOutcome) {
   EXPECT_CALL(*stats, onSwitchCancelled(SwitchCancelReason::ExplicitCancel))
       .WillOnce([&] { measured.push_back(Kind::Cancelled); });
   abr.onStarted = [&](const FullTrackName&, const SwitchingSet&) { ++starts; };
+  abr.onStartupObserved = [&](const StartupObservation& observation) {
+    ++observedStarts;
+    EXPECT_EQ(starts, 1);
+    EXPECT_EQ(observation.requestID, RequestID(1));
+    EXPECT_EQ(observation.track, (FullTrackName{kBroadcast, "r--abr"}));
+    EXPECT_EQ(observation.lane.trackName, "video0");
+    EXPECT_EQ(observation.lane.bitrateBps, 300000);
+    EXPECT_FALSE(observation.hardSwitching);
+    EXPECT_TRUE(sent_.empty());
+  };
   abr.onClosed = [&](const FullTrackName&) { ++closes; };
   abr.onOutcome = [&](const FullTrackName&, const SwitchOutcome& outcome) {
     hookOutcomes.push_back(outcome.kind);
+  };
+  abr.onSwitchObserved = [&](const SwitchObservation& observation) {
+    EXPECT_EQ(observation.requestID, RequestID(1));
+    EXPECT_EQ(observation.track, (FullTrackName{kBroadcast, "r--abr"}));
+    EXPECT_FALSE(observation.hardSwitching);
+    EXPECT_EQ(
+        observation.effectiveMaxWait,
+        observation.outcome.kind == Kind::Prepared ? std::optional(50ms)
+                                                   : std::nullopt);
+    EXPECT_FALSE(observation.hardSwitchSkippedGroups);
+    EXPECT_FALSE(observation.hardSwitchLaggingGroups);
+    EXPECT_FALSE(observation.hardSwitchWait);
+    if (observation.outcome.kind == Kind::Prepared) {
+      EXPECT_EQ(
+          observation.fromLaneBitrateBps,
+          observation.outcome.fromLane == "video0" ? 300000 : 600000);
+      EXPECT_EQ(
+          observation.targetLaneBitrateBps,
+          observation.outcome.targetLane == "video0" ? 300000 : 600000);
+    } else {
+      EXPECT_FALSE(observation.fromLaneBitrateBps);
+      EXPECT_FALSE(observation.targetLaneBitrateBps);
+    }
+    if (observation.outcome.kind == Kind::Cancelled) {
+      EXPECT_EQ(
+          observation.outcome.cancelReason, SwitchCancelReason::ExplicitCancel);
+    }
+    observations.push_back(observation.outcome.kind);
   };
   manager_ = std::make_shared<MoQLaneManager>(
       proxy_, kBroadcast, kMaxWait, std::move(abr));
@@ -1802,6 +1878,7 @@ TEST_F(LaneManagerTest, HooksSeeTheStartAndEachOutcome) {
   ASSERT_TRUE(handle.hasValue());
   EXPECT_TRUE(subscribe(Role::Video, 2).hasError());
   EXPECT_EQ(starts, 1);
+  EXPECT_EQ(observedStarts, 1);
 
   auto old = lanes_.at("video0")->beginSubgroup(0, 0, 0, {});
   ASSERT_TRUE(old.hasValue());
@@ -1830,6 +1907,35 @@ TEST_F(LaneManagerTest, HooksSeeTheStartAndEachOutcome) {
   EXPECT_EQ(
       hookOutcomes,
       (std::vector<Kind>{Kind::Prepared, Kind::Committed, Kind::Prepared}));
+  EXPECT_EQ(observations, measured);
+  EXPECT_EQ(observedStarts, 1);
+}
+
+TEST_F(LaneManagerTest, ObservationsUseTheEffectiveWaitWithoutStats) {
+  for (const auto maxWait :
+       {std::optional<std::chrono::milliseconds>{}, std::optional(0ms)}) {
+    LaneManagerAbrOptions abr;
+    std::vector<Kind> observed;
+    abr.onSwitchObserved = [&](const SwitchObservation& observation) {
+      observed.push_back(observation.outcome.kind);
+      EXPECT_FALSE(observation.fromLaneBitrateBps);
+      EXPECT_FALSE(observation.targetLaneBitrateBps);
+      EXPECT_EQ(
+          observation.effectiveMaxWait,
+          observation.outcome.kind == Kind::Prepared
+              ? std::optional(maxWait.value_or(kMaxWait))
+              : std::nullopt);
+    };
+    manager_ =
+        std::make_shared<MoQLaneManager>(proxy_, kBroadcast, kMaxWait, abr);
+    ON_CALL(*policy_, select(_, "video0", 6, _, CurrentLaneState::Available))
+        .WillByDefault(Return(SwitchPlan{"video1", maxWait}));
+    auto video = subscribe(Role::Video);
+    ASSERT_TRUE(video.hasValue());
+    publish("video0", 6);
+    video.value()->unsubscribe();
+    EXPECT_EQ(observed, (std::vector<Kind>{Kind::Prepared, Kind::Cancelled}));
+  }
 }
 
 TEST_F(LaneManagerTest, PassThroughSendsNoCatalogInit) {
@@ -4000,6 +4106,21 @@ TEST_F(LaneManagerTest, RetryingALaneDoesNotForgetItsDroppedSubgroups) {
 }
 
 TEST_F(LaneManagerTest, SendsTheHeldGroupWhenTheTargetMissesTheWait) {
+  LaneManagerAbrOptions abr;
+  std::vector<Kind> observed;
+  abr.onSwitchObserved = [&](const SwitchObservation& observation) {
+    observed.push_back(observation.outcome.kind);
+    if (observation.outcome.kind == Kind::Prepared) {
+      EXPECT_EQ(observation.effectiveMaxWait, 1ms);
+      EXPECT_EQ(observation.outcome.group, 6);
+    } else {
+      EXPECT_FALSE(observation.effectiveMaxWait);
+      EXPECT_EQ(observation.outcome.group, 7);
+      EXPECT_EQ(observation.outcome.cancelReason, SwitchCancelReason::Deadline);
+    }
+  };
+  manager_ =
+      std::make_shared<MoQLaneManager>(proxy_, kBroadcast, kMaxWait, abr);
   auto video = subscribe(Role::Video);
   ASSERT_TRUE(video.hasValue());
   ON_CALL(*policy_, select(_, "video0", 6, _, CurrentLaneState::Available))
@@ -4016,6 +4137,7 @@ TEST_F(LaneManagerTest, SendsTheHeldGroupWhenTheTargetMissesTheWait) {
       (std::vector<Sent>{
           {6, "video0", "v0"}, {7, "video0", "v0"}, {8, "video0", "v0"}}));
   EXPECT_EQ(outcomes_, (std::vector<Kind>{Kind::Prepared, Kind::Cancelled}));
+  EXPECT_EQ(observed, outcomes_);
 }
 
 TEST_F(LaneManagerTest, UnsubscribeDuringHeldGroupOpenDropsBufferedObjects) {
@@ -4135,6 +4257,163 @@ TEST_F(LaneManagerTest, BackgroundLaneEndOnlyRemovesTheLane) {
       });
   publish("video0", 6);
   EXPECT_EQ(subscribeAttempts_.at("video1"), 1);
+}
+
+TEST_F(LaneManagerTest, HardSwitchStatsMeasureThePreparedLagAndCommittedGap) {
+  for (const auto targetGroup :
+       {std::optional<uint64_t>{},
+        std::optional<uint64_t>{38},
+        std::optional<uint64_t>{41},
+        std::optional<uint64_t>{44}}) {
+    SCOPED_TRACE(targetGroup.value_or(0));
+    LaneManagerAbrOptions abr;
+    abr.hardSwitching = true;
+    abr.onStartupObserved = [](const StartupObservation& observation) {
+      EXPECT_TRUE(observation.hardSwitching);
+    };
+    const auto committedGroup = targetGroup == 44 ? 45 : 42;
+    const auto lag = targetGroup
+        ? std::optional<uint64_t>{targetGroup == 38 ? 3u : 0u}
+        : std::nullopt;
+    std::vector<Kind> observed;
+    abr.onSwitchObserved = [&](const SwitchObservation& observation) {
+      observed.push_back(observation.outcome.kind);
+      EXPECT_TRUE(observation.hardSwitching);
+      EXPECT_FALSE(observation.effectiveMaxWait);
+      if (observation.outcome.kind == Kind::Committed) {
+        EXPECT_EQ(observation.hardSwitchSkippedGroups, committedGroup - 42);
+        EXPECT_EQ(observation.hardSwitchLaggingGroups, lag);
+        ASSERT_TRUE(observation.hardSwitchWait);
+        EXPECT_GE(*observation.hardSwitchWait, 1ms);
+      } else {
+        EXPECT_FALSE(observation.hardSwitchSkippedGroups);
+        EXPECT_FALSE(observation.hardSwitchLaggingGroups);
+        EXPECT_FALSE(observation.hardSwitchWait);
+      }
+    };
+    auto stats = std::make_shared<NiceMock<MockLaneManagerStats>>();
+    abr.stats = stats;
+    manager_ =
+        std::make_shared<MoQLaneManager>(proxy_, kBroadcast, kMaxWait, abr);
+    auto video = subscribe(Role::Video);
+    ASSERT_TRUE(video.hasValue());
+    if (targetGroup) {
+      publish("video1", *targetGroup);
+    }
+    ON_CALL(*policy_, select(_, "video0", 41, _, CurrentLaneState::Available))
+        .WillByDefault(Return(planTo("video1", 0ms)));
+    EXPECT_CALL(
+        *stats,
+        onHardSwitchCommitted(committedGroup - 42, lag, testing::Ge(1ms)))
+        .Times(1);
+    publish("video0", 41);
+    // Advancing the source while pending must not move the measured cutoff.
+    publish("video0", 42);
+    if (targetGroup == 38) {
+      for (uint64_t group = 39; group <= 41; ++group) {
+        publish("video1", group);
+      }
+    }
+    evb_.runAfterDelay([&] { publish("video1", committedGroup); }, 10);
+    evb_.loop();
+    publish("video1", committedGroup + 1);
+    video.value()->unsubscribe();
+    EXPECT_EQ(observed, (std::vector<Kind>{Kind::Prepared, Kind::Committed}));
+  }
+}
+
+TEST_F(LaneManagerTest, HardSwitchPreservesAcceptedStreamsAcrossCommitAndEnd) {
+  for (const bool trackEnded : {false, true}) {
+    SCOPED_TRACE(trackEnded);
+    LaneManagerAbrOptions abr;
+    abr.hardSwitching = true;
+    auto stats = std::make_shared<NiceMock<MockLaneManagerStats>>();
+    abr.stats = stats;
+    if (trackEnded) {
+      EXPECT_CALL(*stats, onHardSwitchCommitted(_, _, _)).Times(0);
+    } else {
+      EXPECT_CALL(
+          *stats, onHardSwitchCommitted(3, testing::Eq(std::nullopt), _))
+          .Times(1);
+    }
+    manager_ =
+        std::make_shared<MoQLaneManager>(proxy_, kBroadcast, kMaxWait, abr);
+    sent_.clear();
+    outcomes_.clear();
+    auto video = subscribe(Role::Video);
+    ASSERT_TRUE(video.hasValue());
+    ON_CALL(*policy_, select(_, "video0", 41, _, CurrentLaneState::Available))
+        .WillByDefault(Return(planTo("video1", 0ms)));
+
+    auto downstream =
+        std::make_shared<testing::StrictMock<MockSubgroupConsumer>>();
+    EXPECT_CALL(*client_, beginSubgroup(_, _, _, _))
+        .Times(testing::AnyNumber())
+        .WillRepeatedly(testing::DoDefault());
+    EXPECT_CALL(*client_, beginSubgroup(41, 0, _, _))
+        .WillOnce(Return(downstream));
+    EXPECT_CALL(*downstream, beginObject(0, 8, _, _))
+        .WillOnce([](uint64_t, uint64_t, Payload payload, const Extensions&) {
+          EXPECT_EQ(payload->to<std::string>(), "v0abcd");
+          return folly::unit;
+        });
+    EXPECT_CALL(*downstream, objectPayload(_, true))
+        .WillOnce([](Payload payload, bool) {
+          EXPECT_EQ(payload->to<std::string>(), "ef");
+          return ObjectPublishStatus::DONE;
+        });
+    auto stream = lanes_.at("video0")->beginSubgroup(
+        41, 0, kDefaultPriority, {.beginsWithFirstObject = true});
+    ASSERT_TRUE(stream.hasValue());
+    ASSERT_TRUE(stream.value()
+                    ->beginObject(0, 6, folly::IOBuf::copyBuffer("abcd"))
+                    .hasValue());
+    publish("video0", 42);
+    publish("video0", 43);
+
+    if (trackEnded) {
+      EXPECT_CALL(*handles_.at("video0"), unsubscribe(_)).Times(0);
+      EXPECT_CALL(*client_, publishDone(_))
+          .WillOnce([](const PublishDone& done) {
+            EXPECT_EQ(done.statusCode, PublishDoneStatusCode::TRACK_ENDED);
+            return folly::unit;
+          });
+      ASSERT_TRUE(
+          lanes_.at("video0")
+              ->publishDone(
+                  {RequestID(1), PublishDoneStatusCode::TRACK_ENDED, 0, ""})
+              .hasValue());
+    } else {
+      auto incomplete = lanes_.at("video1")->beginSubgroup(
+          44, 0, kDefaultPriority, {.beginsWithFirstObject = false});
+      ASSERT_TRUE(incomplete.hasValue());
+      incomplete.value()->object(
+          1, folly::IOBuf::copyBuffer("missed"), noExtensions(), true);
+    }
+    publish("video1", 45);
+    publish("video0", 44);
+    EXPECT_EQ(
+        sent_,
+        (trackEnded ? std::vector<Sent>{}
+                    : std::vector<Sent>{{45, "video1", "v1"}}));
+    EXPECT_EQ(
+        outcomes_,
+        (std::vector<Kind>{
+            Kind::Prepared, trackEnded ? Kind::Cancelled : Kind::Committed}));
+    EXPECT_TRUE(
+        testing::Mock::VerifyAndClearExpectations(handles_.at("video0").get()));
+    if (trackEnded) {
+      EXPECT_CALL(*handles_.at("video0"), unsubscribe(_)).Times(1);
+    }
+    ASSERT_TRUE(stream.value()
+                    ->objectPayload(folly::IOBuf::copyBuffer("ef"), true)
+                    .hasValue());
+    if (trackEnded) {
+      evb_.loop();
+    }
+    video.value()->unsubscribe();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(client_.get()));
+  }
 }
 
 TEST_F(LaneManagerTest, TrackEndSendsTheHeldGroupFirst) {

@@ -163,7 +163,8 @@ inline DatagramType getDatagramType(
 
 class MoQFrameParser {
  public:
-  MoQFrameParser() = default;
+  explicit MoQFrameParser(uint64_t version)
+      : version_(version), useMoQVarint_(getDraftMajorVersion(version) >= 17) {}
   MoQFrameParser(const MoQFrameParser&) = delete;
   MoQFrameParser& operator=(const MoQFrameParser&) = delete;
   MoQFrameParser(MoQFrameParser&&) noexcept = default;
@@ -350,13 +351,7 @@ class MoQFrameParser {
       size_t& length,
       ObjectHeader& objectHeader) const noexcept;
 
-  void initializeVersion(uint64_t versionIn) {
-    XCHECK(!version_) << "Version already initialized";
-    version_ = versionIn;
-    useMoQVarint_ = getDraftMajorVersion(versionIn) >= 17;
-  }
-
-  std::optional<uint64_t> getVersion() const {
+  uint64_t getVersion() const {
     return version_;
   }
 
@@ -376,9 +371,9 @@ class MoQFrameParser {
       uint64_t version);
 
   // Version-aware varint decode. Dispatches to QUIC varint on drafts <17 and
-  // MoQ varint on drafts >=17. The dispatch flag is cached in
-  // `initializeVersion` so this stays a single load + branch. The default cap
-  // branches on the dispatch flag: MoQ varints can be 9 bytes, QUIC varints 8.
+  // MoQ varint on drafts >=17. The dispatch flag is cached at construction so
+  // this stays a single load + branch. The default cap branches on the
+  // dispatch flag: MoQ varints can be 9 bytes, QUIC varints 8.
   quic::Optional<std::pair<uint64_t, size_t>> decodeVarint(
       folly::io::Cursor& cursor) const {
     if (useMoQVarint_) {
@@ -596,8 +591,8 @@ class MoQFrameParser {
       bool isClientSetup,
       SetupParameters& params) const noexcept;
 
-  std::optional<uint64_t> version_;
-  bool useMoQVarint_{false};
+  uint64_t version_;
+  bool useMoQVarint_;
   mutable MoQTokenCache fallbackTokenCache_;
   MoQTokenCache* tokenCache_{nullptr};
   std::shared_ptr<const MessageParameterExtensions> messageParameterExtensions_;
@@ -639,6 +634,9 @@ class MoQFrameWriter {
   using DataStream = MoQFrameObserver::DataStream;
 
  public:
+  explicit MoQFrameWriter(uint64_t version)
+      : version_(version), useMoQVarint_(getDraftMajorVersion(version) >= 17) {}
+
   // options.priorityPresent is ignored; objectHeader.priority decides whether
   // the priority byte is written.
   WriteResult writeSubgroupHeader(
@@ -729,6 +727,16 @@ class MoQFrameWriter {
       folly::IOBufQueue& writeBuf,
       const PublishNamespaceOk& publishNamespaceOk) const noexcept;
 
+  WriteResult writeRequestUpdateOk(
+      folly::IOBufQueue& writeBuf,
+      const RequestOk& requestUpdateOk) const noexcept;
+
+  WriteResult writeSubscribeTracksOk(
+      folly::IOBufQueue& writeBuf,
+      const SubscribeTracksOk& subscribeTracksOk) const noexcept;
+
+  // Writes the params as given. The writers for specific responses remove an
+  // EXPIRES that the negotiated draft does not allow.
   WriteResult writeRequestOk(
       folly::IOBufQueue& writeBuf,
       const RequestOk& requestOk,
@@ -815,13 +823,7 @@ class MoQFrameWriter {
       const std::string& tokenValue,
       const std::optional<uint64_t>& forceVersion = std::nullopt) const;
 
-  void initializeVersion(uint64_t versionIn) {
-    XCHECK(!version_) << "Version already initialized";
-    version_ = versionIn;
-    useMoQVarint_ = getDraftMajorVersion(versionIn) >= 17;
-  }
-
-  std::optional<uint64_t> getVersion() const {
+  uint64_t getVersion() const {
     return version_;
   }
 
@@ -1067,18 +1069,12 @@ class MoQFrameWriter {
   struct PendingKey {
     uint64_t value{0}; // 0 means none.
     PendingKey() = default;
-    PendingKey(const PendingKey& other) noexcept {
-      XCHECK_EQ(other.value, 0u) << "Copying a writer with a pending stream";
-    }
-    PendingKey& operator=(const PendingKey& other) noexcept {
-      XCHECK_EQ(other.value, 0u) << "Copying a writer with a pending stream";
-      value = 0;
-      return *this;
-    }
+    PendingKey(const PendingKey& other) noexcept;
+    PendingKey& operator=(const PendingKey& other) noexcept;
   };
 
-  std::optional<uint64_t> version_;
-  bool useMoQVarint_{false};
+  uint64_t version_;
+  bool useMoQVarint_;
   std::shared_ptr<MoQFrameObserver> frameObserver_;
   uint64_t frameStreamID_{0};
   PendingKey pendingKey_;

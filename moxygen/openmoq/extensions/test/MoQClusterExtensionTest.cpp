@@ -56,8 +56,7 @@ std::optional<PublishNamespace> roundTripPublishNamespace(
     std::vector<Parameter> params,
     std::shared_ptr<const MessageParameterExtensions> writeRules,
     std::shared_ptr<const MessageParameterExtensions> parseRules) {
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   writer.setMessageParameterExtensions(std::move(writeRules));
   PublishNamespace pubNs;
   pubNs.requestID = RequestID(0);
@@ -70,8 +69,7 @@ std::optional<PublishNamespace> roundTripPublishNamespace(
     return std::nullopt;
   }
   auto serialized = buf.move();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersionDraft18);
+  MoQFrameParser parser(kVersionDraft18);
   parser.setMessageParameterExtensions(std::move(parseRules));
   folly::io::Cursor cursor(serialized.get());
   EXPECT_TRUE(parser.decodeVarint(cursor).has_value());
@@ -86,8 +84,7 @@ std::optional<PublishNamespace> roundTripPublishNamespace(
 std::optional<RequestUpdate> roundTripRequestUpdate(
     std::vector<Parameter> params,
     std::shared_ptr<const MessageParameterExtensions> rules) {
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   writer.setMessageParameterExtensions(rules);
   RequestUpdate update;
   update.requestID = RequestID(2);
@@ -99,8 +96,7 @@ std::optional<RequestUpdate> roundTripRequestUpdate(
     return std::nullopt;
   }
   auto serialized = buf.move();
-  MoQFrameParser parser;
-  parser.initializeVersion(kVersionDraft18);
+  MoQFrameParser parser(kVersionDraft18);
   parser.setMessageParameterExtensions(std::move(rules));
   folly::io::Cursor cursor(serialized.get());
   EXPECT_TRUE(parser.decodeVarint(cursor).has_value());
@@ -220,8 +216,7 @@ TEST(MoQClusterExtensionTest, NamespaceCarriesOneHopPath) {
   auto write =
       [](std::shared_ptr<const MessageParameterExtensions> extensions,
          std::vector<Parameter> params) -> std::unique_ptr<folly::IOBuf> {
-    MoQFrameWriter writer;
-    writer.initializeVersion(kVersionDraft18);
+    MoQFrameWriter writer(kVersionDraft18);
     writer.setMessageParameterExtensions(std::move(extensions));
     Namespace ns;
     ns.trackNamespaceSuffix = TrackNamespace({"cluster"});
@@ -235,8 +230,7 @@ TEST(MoQClusterExtensionTest, NamespaceCarriesOneHopPath) {
     return buf.move();
   };
   auto parse = [&rules](const folly::IOBuf& serialized) {
-    MoQFrameParser parser;
-    parser.initializeVersion(kVersionDraft18);
+    MoQFrameParser parser(kVersionDraft18);
     parser.setMessageParameterExtensions(rules);
     folly::io::Cursor cursor(&serialized);
     EXPECT_TRUE(parser.decodeVarint(cursor).has_value());

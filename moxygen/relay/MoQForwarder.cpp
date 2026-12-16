@@ -5,6 +5,7 @@
  */
 
 #include "moxygen/relay/MoQForwarder.h"
+#include <folly/futures/Future.h>
 #include <folly/logging/xlog.h>
 #include "moxygen/FillFetch.h"
 #include "moxygen/MoQTrackProperties.h"
@@ -237,6 +238,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
     XLOG(ERR) << "addSubscriber called on draining track";
     return nullptr;
   }
+  applyFulfilledLargest();
   const TrackAlias trackAlias(subReq.requestID.value);
   XCHECK(consumer);
   consumer->setTrackAlias(trackAlias);
@@ -265,7 +267,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
   // entry was actually inserted.
   auto [it, inserted] = subscribers_.emplace(sessionId, subscriber);
   if (inserted && subReq.forward) {
-    addForwardingSubscriber();
+    addForwardingSubscriber(*subscriber);
   }
   if (!inserted && replaceDuplicateSubscriptions_) {
     replaceSubscriber(it, subscriber);
@@ -281,6 +283,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
     XLOG(ERR) << "addSubscriber called on draining track";
     return nullptr;
   }
+  applyFulfilledLargest();
   auto subscriber = std::make_shared<MoQForwarder::Subscriber>(
       *this,
       SubscribeOk{
@@ -297,7 +300,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
       forward);
   auto [it, inserted] = subscribers_.emplace(sessionId, subscriber);
   if (inserted && forward) {
-    addForwardingSubscriber();
+    addForwardingSubscriber(*subscriber);
   }
   return it->second;
 }
@@ -311,6 +314,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
     XLOG(ERR) << "addSubscriber called on draining track";
     return nullptr;
   }
+  applyFulfilledLargest();
   auto subscriber = std::make_shared<MoQForwarder::Subscriber>(
       *this,
       SubscribeOk{
@@ -331,7 +335,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
     if (passive) {
       passiveCount_++;
     } else if (forward) {
-      addForwardingSubscriber();
+      addForwardingSubscriber(*subscriber);
     }
   }
   return it->second;
@@ -339,7 +343,9 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
 
 folly::Expected<SubscribeRange, FetchError> MoQForwarder::resolveJoiningFetch(
     SessionId sessionId,
-    const JoiningFetch& joining) const {
+    const JoiningFetch& joining) {
+  // A reply that completed but was not applied yet can raise joiningLocation.
+  applyFulfilledLargest();
   auto subIt = subscribers_.find(sessionId);
   if (subIt == subscribers_.end()) {
     XLOG(ERR) << "Session not found";
@@ -523,7 +529,9 @@ void MoQForwarder::replaceSubscriber(
   if (replaced->shouldForward && !subscriber->shouldForward) {
     removeForwardingSubscriber();
   } else if (!replaced->shouldForward && subscriber->shouldForward) {
-    addForwardingSubscriber();
+    addForwardingSubscriber(*subscriber);
+  } else if (subscriber->shouldForward) {
+    subscriber->awaitingResume = !pendingResumes_.empty();
   }
   replaced->detach();
   XLOG(DBG1) << "Replacing subscriber=" << replaced.get()
@@ -858,22 +866,110 @@ void MoQForwarder::addForwardingSubscriber() {
   if (forwardingSubscribers_++ == 0) {
     refusedUpstream_ = false;
     if (callback_) {
-      callback_->forwardChanged(this, true);
+      fireForwardChanged(true);
     }
   } else {
     renewForwarding();
   }
 }
 
+void MoQForwarder::addForwardingSubscriber(Subscriber& subscriber) {
+  // Marked before the resume fires, because the callback can apply its reply
+  // before it returns.
+  subscriber.awaitingResume = true;
+  addForwardingSubscriber();
+  subscriber.awaitingResume = !pendingResumes_.empty();
+}
+
 void MoQForwarder::renewForwarding() {
   if (std::exchange(refusedUpstream_, false) && callback_) {
-    callback_->forwardChanged(this, true);
+    fireForwardChanged(true);
   }
+}
+
+MoQForwarder::LargestPromise MoQForwarder::addPendingLargest() {
+  auto state = std::make_shared<LargestPromise::State>();
+  pendingResumes_.push_back({.reply = state, .largestBeforeResume = largest_});
+  return LargestPromise(std::move(state));
+}
+
+void MoQForwarder::fireForwardChanged(bool forward) {
+  LargestPromise largest;
+  if (forward) {
+    largest = addPendingLargest();
+  }
+  callback_->forwardChanged(this, forward, std::move(largest));
+}
+
+void MoQForwarder::applyFulfilledLargest() {
+  std::optional<AbsoluteLocation> replyLargest;
+  auto applied = std::erase_if(pendingResumes_, [&](const auto& pending) {
+    if (!pending.reply->isFulfilled()) {
+      return false;
+    }
+    if (auto largest = pending.reply->getSemiFuture().value()) {
+      // Upstream's locations went backwards, for example after the publisher
+      // restarted.
+      if (pending.largestBeforeResume &&
+          *largest < *pending.largestBeforeResume) {
+        XLOG(WARN) << "Resume of " << fullTrackName_ << " reported Largest "
+                   << *largest << ", below " << *pending.largestBeforeResume
+                   << " from before the pause";
+      }
+      updateLargest(largest->group, largest->object);
+      replyLargest = std::max(replyLargest.value_or(*largest), *largest);
+    }
+    return true;
+  });
+  if (applied == 0) {
+    return;
+  }
+  // A waiter's joining FETCH ends at the later of where it joined and the
+  // replies' Largest. Objects past that point reach it live.
+  bool batchDone = pendingResumes_.empty();
+  for (auto& [_, subscriber] : subscribers_) {
+    if (!subscriber->awaitingResume) {
+      continue;
+    }
+    if (replyLargest && subscriber->shouldForward) {
+      auto& joined = subscriber->joiningLocation;
+      joined = joined ? std::max(*joined, *replyLargest) : *replyLargest;
+    }
+    subscriber->awaitingResume = !batchDone;
+  }
+}
+
+std::optional<folly::SemiFuture<folly::Unit>>
+MoQForwarder::joiningLocationReady(const Subscriber& subscriber) {
+  applyFulfilledLargest();
+  if (!subscriber.awaitingResume) {
+    return std::nullopt;
+  }
+  return pendingResumesReady();
+}
+
+std::optional<folly::SemiFuture<folly::Unit>> MoQForwarder::largestReady() {
+  applyFulfilledLargest();
+  return pendingResumesReady();
+}
+
+std::optional<folly::SemiFuture<folly::Unit>>
+MoQForwarder::pendingResumesReady() {
+  if (pendingResumes_.empty()) {
+    return std::nullopt;
+  }
+  // Wait for all of them. The newest one can complete empty.
+  std::vector<folly::SemiFuture<folly::Unit>> ready;
+  ready.reserve(pendingResumes_.size());
+  for (const auto& pending : pendingResumes_) {
+    ready.push_back(pending.reply->getSemiFuture().unit());
+  }
+  return folly::collectAll(std::move(ready)).unit();
 }
 
 void MoQForwarder::removeForwardingSubscriber() {
   if (--forwardingSubscribers_ == 0 && callback_) {
-    callback_->forwardChanged(this, false);
+    fireForwardChanged(false);
   }
 }
 
@@ -889,6 +985,7 @@ void MoQForwarder::tryProcessNewGroupRequest(
   if (!getPublisherDynamicGroups(extensions_).value_or(false)) {
     return;
   }
+  applyFulfilledLargest();
   // non-zero value <= LargestGroup means the new group is already
   // available — do not send upstream.
   if (*value != 0 && largest_.has_value() && *value <= largest_->group) {
@@ -942,6 +1039,15 @@ void MoQForwarder::Subscriber::updateLargest(AbsoluteLocation largest) {
   if (shouldForward) {
     joiningLocation = largest;
   }
+  resolveStart(largest);
+}
+
+void MoQForwarder::Subscriber::resolveStart(
+    std::optional<AbsoluteLocation> largest) {
+  // Such a filter is open-ended, so the later start cannot pass the end.
+  if (filter.needsLargest()) {
+    range.start = toSubscribeRange(filter, largest).start;
+  }
 }
 
 void MoQForwarder::Subscriber::setExtensions(Extensions extensions) {
@@ -987,7 +1093,7 @@ void MoQForwarder::Subscriber::updateForwardState(bool newForward) {
   if (shouldForward && !wasForwarding) {
     // The joining FETCH covers objects published while paused.
     joiningLocation = forwarder->largest();
-    forwarder->addForwardingSubscriber();
+    forwarder->addForwardingSubscriber(*this);
   } else if (shouldForward) {
     forwarder->renewForwarding();
   } else if (wasForwarding) {
@@ -1006,6 +1112,7 @@ void MoQForwarder::Subscriber::onPublishOk(const PublishOk& pubOk) {
     return;
   }
   range = toSubscribeRange(pubOk.filter, forwarder->largest());
+  filter = pubOk.filter;
 
   updateForwardState(pubOk.forward);
 
@@ -1050,47 +1157,88 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
       .requestID = requestUpdate.requestID,
       .requestSpecificParams = {},
       .trackProperties = {}};
-  if (forwarder) {
-    // Only update forward state if explicitly provided
-    if (requestUpdate.forward.has_value()) {
-      updateForwardState(*requestUpdate.forward);
-      // A subscriber can ask for a refused subgroup again while it is still
-      // forwarding, so the clear cannot wait for a false->true flip.
-      if (shouldForward) {
-        tombstonedSubgroups.clear();
-        if (joiningLocation) {
-          // The end of the gap that the subscriber can now fetch.
-          ok.requestSpecificParams.emplace_back(
-              folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT),
-              *joiningLocation);
-        }
-      }
-    }
-    // Only update new group request if provided
-    forwarder->tryProcessNewGroupRequest(requestUpdate.params);
-    if (requestUpdate.fill) {
-      requestFill(
-          requestUpdate.requestID, *requestUpdate.fill, forwarder->largest());
+  if (!forwarder) {
+    co_return ok;
+  }
+  // Only update forward state if explicitly provided
+  if (requestUpdate.forward.has_value()) {
+    updateForwardState(*requestUpdate.forward);
+    // A subscriber can ask for a refused subgroup again while it is still
+    // forwarding, so the clear cannot wait for a false->true flip.
+    if (shouldForward) {
+      tombstonedSubgroups.clear();
     }
   }
+  // Only update new group request if provided
+  forwarder->tryProcessNewGroupRequest(requestUpdate.params);
 
+  // A later update can replace these during the wait.
+  auto fillFilter = filter;
+  auto fillPriority = priority;
+  // While a resume of this subscriber is pending, the gap ends at
+  // joiningLocation once the replies are applied. Otherwise it ends at
+  // largest(). The OK's Largest, a fill and any filter change resolve there.
+  bool resolvesLargest = requestUpdate.fill || requestUpdate.filter;
+  bool joining = shouldForward && awaitingResume;
+  if (joining && (resolvesLargest || requestUpdate.forward.has_value())) {
+    while (forwarder) {
+      auto ready = forwarder->joiningLocationReady(*this);
+      if (!ready) {
+        break;
+      }
+      co_await std::move(*ready);
+    }
+  } else if (resolvesLargest) {
+    if (auto ready = forwarder->largestReady()) {
+      co_await std::move(*ready);
+    }
+  }
+  std::optional<AbsoluteLocation> largest;
+  if (forwarder) {
+    largest = joining && shouldForward ? joiningLocation : forwarder->largest();
+    if (requestUpdate.filter) {
+      resolveStart(largest);
+    }
+  }
+  // Every REQUEST_UPDATE_OK carries the Largest Object once the track has
+  // one. A forward update reports the end of the gap it can fetch. Others
+  // report the forwarder's, which a pending resume's joiningLocation lags.
+  auto okLargest =
+      requestUpdate.forward.has_value() && shouldForward && joiningLocation
+      ? joiningLocation
+      : (forwarder ? forwarder->largest() : std::nullopt);
+  if (okLargest) {
+    ok.requestSpecificParams.emplace_back(
+        folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT), *okLargest);
+  }
+  // After the wait, so a fill resolves against the source's Largest.
+  if (requestUpdate.fill && forwarder) {
+    requestFill(
+        requestUpdate.requestID,
+        *requestUpdate.fill,
+        largest,
+        fillFilter,
+        fillPriority);
+  }
   co_return ok;
 }
 
 void MoQForwarder::Subscriber::requestFill(
     RequestID fillRequestID,
     const FillParameters& fill,
-    std::optional<AbsoluteLocation> largest) {
+    std::optional<AbsoluteLocation> largest,
+    const LocationFilter& fillFilter,
+    uint8_t fillPriority) {
   if (!forwarder || !forwarder->callback_ || !trackConsumer) {
     return;
   }
   auto fetch = makeFillFetch(
       forwarder->fullTrackName(),
       fillRequestID,
-      filter,
+      fillFilter,
       fill,
       largest,
-      priority,
+      fillPriority,
       params);
   if (!fetch) {
     return;

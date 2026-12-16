@@ -478,8 +478,7 @@ CO_TEST_P_X(DisabledTokenCacheTest, SetupRegistrationsRemainUncached) {
 
   const std::string token = "uncached-setup-token";
   expectedSetupTokens_ = {{7, token, 42}, {7, token, 42}};
-  MoQFrameWriter writer;
-  writer.initializeVersion(getServerSelectedVersion());
+  MoQFrameWriter writer(getServerSelectedVersion());
   auto setup = getClientSetup(initialMaxRequestID_);
   for (size_t i = 0; i < 2; ++i) {
     setup.params.insertParam(Parameter(
@@ -1121,8 +1120,7 @@ CO_TEST_P_X(LegacyGoawayDuringSetupTest, RefusesRequestSentWithSetup) {
   serverSession_->start();
   EXPECT_CALL(*serverPublisher, subscribe(_, _)).Times(0);
 
-  MoQFrameWriter writer;
-  writer.initializeVersion(getServerSelectedVersion());
+  MoQFrameWriter writer(getServerSelectedVersion());
   folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
   EXPECT_TRUE(writeClientSetup(
                   writeBuf,
@@ -1161,7 +1159,8 @@ CO_TEST_P_X(GoawayTimeoutTest, ZeroTimeoutDoesNotCloseOpenPeerSubscription) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
-// Waiting for acks does not push the close past a sooner GOAWAY deadline.
+// Waiting for acks does not push the close past a sooner GOAWAY deadline, and
+// the deadline closes with GOAWAY_TIMEOUT.
 CO_TEST_P_X(GoawayTimeoutTest, DrainFlushKeepsSoonerGoawayDeadline) {
   co_await setupMoQSession();
   for (auto& [id, stream] : serverWt_->writeHandles) {
@@ -1177,7 +1176,8 @@ CO_TEST_P_X(GoawayTimeoutTest, DrainFlushKeepsSoonerGoawayDeadline) {
   co_await folly::coro::sleep(std::chrono::milliseconds(100));
   EXPECT_TRUE(serverSession_->isClosed());
   EXPECT_EQ(
-      serverSession_->getCloseResult()->error, SessionCloseErrorCode::NO_ERROR);
+      serverSession_->getCloseResult()->error,
+      SessionCloseErrorCode::GOAWAY_TIMEOUT);
 }
 
 // A GOAWAY sent with no open requests reaches the peer before the close.
@@ -1900,8 +1900,7 @@ CO_TEST_P_X(Draft18Test, PeerRequestIDAtEndOfSpaceClosesSession) {
 
 CO_TEST_P_X(Draft18Test, PaddingDatagramIsDiscarded) {
   co_await setupMoQSession();
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
   auto result = writer.writePaddingDatagram(writeBuf, 8);
   EXPECT_TRUE(result.hasValue());
@@ -1917,8 +1916,7 @@ CO_TEST_P_X(Draft18Test, PaddingDatagramIsDiscarded) {
 }
 CO_TEST_P_X(Draft18Test, PaddingDatagramWithNonZeroByteClosesSession) {
   co_await setupMoQSession();
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
   auto result = writer.writePaddingDatagram(writeBuf, 0);
   EXPECT_TRUE(result.hasValue());
@@ -2016,8 +2014,7 @@ class MoQBidiSetupGateTest : public MoQSessionTest {
         AbsoluteLocation{0, 100},
         true,
         {}};
-    MoQFrameWriter writer;
-    writer.initializeVersion(kVersionDraft18);
+    MoQFrameWriter writer(kVersionDraft18);
     folly::IOBufQueue bytes{folly::IOBufQueue::cacheChainLength()};
     EXPECT_TRUE(writer.writePublish(bytes, request).hasValue());
     EXPECT_TRUE(bidi.writeHandle->writeStreamData(bytes.move(), false, nullptr)
@@ -2053,11 +2050,11 @@ class MoQBidiSetupGateTest : public MoQSessionTest {
       std::optional<ErrorCode> parseError;
     } reply;
     MoQBidiStreamCodec codec(
+        kVersionDraft18,
         &reply,
         std::initializer_list<FrameType>{},
         stream.requestID,
         FrameType::REQUEST_OK);
-    codec.initializeVersion(kVersionDraft18);
     codec.onIngress(stream.response->buf_.move(), false);
     EXPECT_FALSE(reply.parseError.has_value());
     EXPECT_FALSE(reply.rejected.has_value());
@@ -2344,8 +2341,7 @@ CO_TEST_P_X(MoQUniControlTest, UniControlDataStreamBeforeSetup) {
   // buffering path and verifies initialData is preserved on replay.
   auto dataWh = CHECK_NOTNULL(serverWt_->createUniStream().value_or(nullptr));
   folly::IOBufQueue dataBuf{folly::IOBufQueue::cacheChainLength()};
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   TrackAlias trackAlias(0); // will match requestID 0
   ObjectHeader objHeader(0, 0, 0, 0, ObjectStatus::NORMAL);
   objHeader.length = 5;
@@ -2429,8 +2425,7 @@ CO_TEST_P_X(MoQUniControlTest, UnknownAliasResolvedThenRemovedAbandonsStream) {
 
   auto dataWh = CHECK_NOTNULL(serverWt_->createUniStream().value_or(nullptr));
   folly::IOBufQueue dataBuf{folly::IOBufQueue::cacheChainLength()};
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   const TrackAlias trackAlias{0};
   ObjectHeader objHeader(0, 0, 0, 0, ObjectStatus::NORMAL);
   objHeader.length = 5;
@@ -2503,8 +2498,7 @@ CO_TEST_P_X(MoQUniControlTest, UnknownAliasSessionTeardownDropsWaiter) {
 
   auto dataWh = CHECK_NOTNULL(serverWt_->createUniStream().value_or(nullptr));
   folly::IOBufQueue dataBuf{folly::IOBufQueue::cacheChainLength()};
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   const TrackAlias trackAlias{0};
   ObjectHeader objHeader(0, 0, 0, 0, ObjectStatus::NORMAL);
   objHeader.length = 5;
@@ -3037,8 +3031,7 @@ CO_TEST_P_X(MoQUniControlTest, UniControlDataStreamFinBeforeSetup) {
   auto dataWh = CHECK_NOTNULL(serverWt_->createUniStream().value_or(nullptr));
   const auto dataStreamId = dataWh->getID();
   folly::IOBufQueue dataBuf{folly::IOBufQueue::cacheChainLength()};
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   TrackAlias trackAlias(0);
   ObjectHeader objHeader(0, 0, 0, 0, ObjectStatus::NORMAL);
   objHeader.length = 5;
@@ -3144,8 +3137,7 @@ CO_TEST_P_X(MoQUniControlTest, BidiRequestBeforeClientSetupWaitsForSetup) {
   serverSession_->start();
   serverSession_->sendSetup(moxygen::Setup{});
 
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
   auto bidi = clientWt_->createBidiStream();
   EXPECT_TRUE(bidi.hasValue());
@@ -3241,8 +3233,7 @@ CO_TEST_P_X(MoQUniControlTest, NegotiatesParameterBeforeBufferedRequest) {
         co_return makeSubscribeOkResult(sub, AbsoluteLocation{0, 0});
       });
 
-  MoQFrameWriter writer;
-  writer.initializeVersion(getServerSelectedVersion());
+  MoQFrameWriter writer(getServerSelectedVersion());
   writer.setMessageParameterExtensions(extensions);
   auto request = getSubscribe(kTestTrackName);
   request.params.insertParam(Parameter(kTestParameter, kTestValue));
@@ -3561,8 +3552,7 @@ CO_TEST_P_X(MoQUniControlTest, BidiRequestStreamFinWithFirstFrame) {
   const auto streamId = bidiResult->writeHandle->getID();
 
   folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
-  MoQFrameWriter writer;
-  writer.initializeVersion(kVersionDraft18);
+  MoQFrameWriter writer(kVersionDraft18);
   EXPECT_TRUE(
       writer.writeSubscribeTracks(writeBuf, getSubscribeTracks()).hasValue());
   bidiResult->writeHandle->writeStreamData(
@@ -3835,6 +3825,8 @@ TEST(MoQClientBaseTest, AdoptedTransportSkipsConnectQuic) {
           quic::TransportSettings{})));
 
   EXPECT_EQ(client.connectQuicCalls, 0);
+  // A direct MoQClientBase subclass wraps the transport in a QuicWtSession.
+  EXPECT_TRUE(client.usesQuicWtSession());
 }
 
 // A protocol that names no supported version closes the transport instead of
@@ -3934,6 +3926,46 @@ TEST(MoQClientTest, TransportStatsUnavailableAfterSocketClose) {
   auto flowControl = client.getConnectionFlowControl();
   ASSERT_FALSE(flowControl.has_value());
   EXPECT_EQ(flowControl.error(), quic::LocalErrorCode::CONNECTION_CLOSED);
+}
+
+// A custom SessionFactory may build the session from a raw pointer to the
+// transport, so the client must keep its QuicWebTransport alive until the
+// session is closed.
+TEST(MoQClientTest, DestructorClosesSessionWhileQuicWebTransportAlive) {
+  folly::EventBase evb;
+  auto exec = std::make_shared<MoQFollyExecutorImpl>(&evb);
+
+  auto quicWebTransport = makeTestQuicWebTransport();
+  std::weak_ptr<proxygen::QuicWebTransport> weakWt = quicWebTransport;
+  struct ExpectTransportAlive : MoQSession::MoQSessionCloseCallback {
+    explicit ExpectTransportAlive(std::weak_ptr<proxygen::QuicWebTransport> wt)
+        : wt(std::move(wt)) {}
+    void onMoQSessionClosed(
+        SessionCloseErrorCode /*error*/,
+        folly::Optional<uint32_t> /*wtError*/) override {
+      ++closes;
+      EXPECT_FALSE(wt.expired());
+    }
+    std::weak_ptr<proxygen::QuicWebTransport> wt;
+    size_t closes{0};
+  } callback(weakWt);
+  auto session = std::make_shared<MoQSession>(
+      folly::MaybeManagedPtr<proxygen::WebTransport>(
+          static_cast<proxygen::WebTransport*>(quicWebTransport.get())),
+      kVersionDraftCurrent,
+      exec);
+  session->setSessionCloseCallback(&callback);
+
+  auto client = std::make_unique<TestMoQClient>(
+      exec, proxygen::URL("https://example.com:443/"));
+  client->moqSession_ = session;
+  client->setQuicWebTransport(std::move(quicWebTransport));
+
+  client.reset();
+
+  EXPECT_EQ(callback.closes, 1);
+  EXPECT_TRUE(session->isClosed());
+  EXPECT_TRUE(weakWt.expired());
 }
 
 TEST(MoQRelayClientTest, ShutdownClearsHandlersAndResetsSession) {
