@@ -1087,15 +1087,8 @@ class MoQSession : public Subscriber,
   folly::coro::Task<void> handlePublish(
       PublishRequest publish,
       std::shared_ptr<ReceiverSubscriptionHandle> publishHandle,
-      std::shared_ptr<ReplyContext> replyContext);
-  // Returns false if the peer reused a live track alias.
-  bool installPublishReceiveState(
-      const FullTrackName& fullTrackName,
-      RequestID requestID,
-      TrackAlias alias,
-      std::optional<uint64_t> publisherPriority,
-      const std::shared_ptr<TrackConsumer>& consumer,
-      std::shared_ptr<MoQTrackStats> trackStats);
+      std::shared_ptr<ReplyContext> replyContext,
+      std::shared_ptr<SubscribeTrackReceiveState> receiveState);
   void publishOk(const PublishOk& pubOk, ReplyContext& replyContext);
   void publishError(
       const PublishError& publishError,

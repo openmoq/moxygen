@@ -859,49 +859,108 @@ CO_TEST_P_X(MoQSessionTest, PublishConnectionDropCleanup) {
     // (This test mainly ensures no crashes occur during cleanup)
   }
 }
+namespace {
+
+enum class HeldReply { Ok, Error, Throw };
+
+PublishRequest heldPublishRequest() {
+  PublishRequest pub;
+  pub.requestID = RequestID(0);
+  pub.fullTrackName = FullTrackName{TrackNamespace{{"test"}}, "test-track"};
+  pub.trackAlias = TrackAlias(100);
+  pub.groupOrder = GroupOrder::OldestFirst;
+  pub.largest = AbsoluteLocation{0, 100};
+  pub.forward = true;
+  return pub;
+}
+
+// The subscriber answers the next PUBLISH with `consumer` and a reply that
+// waits for `release`, then resolves as `outcome` says.
+void expectHeldPublish(
+    MockSubscriber& subscriber,
+    std::shared_ptr<TrackConsumer> consumer,
+    std::shared_ptr<folly::coro::Baton> release,
+    HeldReply outcome,
+    folly::coro::Baton& sawPublish,
+    std::shared_ptr<SubscriptionHandle>* handleOut = nullptr,
+    bool consumerReady = false) {
+  EXPECT_CALL(subscriber, publish(_, _))
+      .WillOnce(
+          [consumer = std::move(consumer),
+           release = std::move(release),
+           outcome,
+           &sawPublish,
+           handleOut,
+           consumerReady](
+              const PublishRequest& pub,
+              std::shared_ptr<SubscriptionHandle> handle)
+              -> Subscriber::PublishResult {
+            if (handleOut) {
+              *handleOut = std::move(handle);
+            }
+            sawPublish.post();
+            return Subscriber::PublishConsumerAndReplyTask{
+                consumer,
+                folly::coro::co_invoke(
+                    [release, outcome, requestID = pub.requestID]()
+                        -> folly::coro::Task<
+                            folly::Expected<PublishOk, PublishError>> {
+                      co_await *release;
+                      if (outcome == HeldReply::Throw) {
+                        throw std::runtime_error("reply failed");
+                      }
+                      if (outcome == HeldReply::Error) {
+                        co_return folly::makeUnexpected(
+                            PublishError{
+                                requestID,
+                                PublishErrorCode::INTERNAL_ERROR,
+                                "rejected"});
+                      }
+                      co_return PublishOk{
+                          requestID,
+                          true,
+                          128,
+                          std::nullopt,
+                          LocationFilter::nextObject()};
+                    }),
+                consumerReady};
+          });
+}
+
+auto publishDoneWith(PublishDoneStatusCode statusCode) {
+  return testing::Field(&PublishDone::statusCode, statusCode);
+}
+
+std::shared_ptr<testing::StrictMock<MockTrackConsumer>> installableConsumer() {
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
+  EXPECT_CALL(*consumer, setTrackAlias(_))
+      .WillRepeatedly(testing::Return(folly::unit));
+  return consumer;
+}
+
+} // namespace
+
 // The subscriber unsubscribes while its reply to the PUBLISH is still pending,
-// so the PUBLISH gets an error reply.
+// so the PUBLISH gets an error reply. The consumer does not get publishDone,
+// even when the session closes before the reply resolves.
 CO_TEST_P_X(MoQSessionTest, PublishUnsubscribedBeforeReply) {
   co_await setupMoQSessionForPublish(initialMaxRequestID_);
 
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
   std::shared_ptr<SubscriptionHandle> serverHandle;
   folly::coro::Baton serverSawPublish;
   auto releaseReply = std::make_shared<folly::coro::Baton>();
-  EXPECT_CALL(*serverSubscriber, publish(_, _))
-      .WillOnce(
-          [&](const PublishRequest& actualPub,
-              std::shared_ptr<SubscriptionHandle> handle)
-              -> Subscriber::PublishResult {
-            serverHandle = std::move(handle);
-            auto consumer =
-                std::make_shared<testing::NiceMock<MockTrackConsumer>>();
-            auto requestID = actualPub.requestID;
-            serverSawPublish.post();
-            return Subscriber::PublishConsumerAndReplyTask{
-                std::static_pointer_cast<TrackConsumer>(consumer),
-                folly::coro::co_invoke(
-                    [releaseReply, requestID]()
-                        -> folly::coro::Task<
-                            folly::Expected<PublishOk, PublishError>> {
-                      co_await *releaseReply;
-                      co_return PublishOk{.requestID = requestID};
-                    })};
-          });
+  expectHeldPublish(
+      *serverSubscriber,
+      consumer,
+      releaseReply,
+      HeldReply::Ok,
+      serverSawPublish,
+      &serverHandle);
 
-  auto publishResult = clientSession_->publish(
-      PublishRequest{
-          .requestID = RequestID(0),
-          .fullTrackName =
-              FullTrackName{TrackNamespace{{"test"}}, "test-track"},
-          .trackAlias = TrackAlias(100),
-          .groupOrder = GroupOrder::OldestFirst,
-          .largest = AbsoluteLocation{0, 100},
-          .forward = true},
-      makePublishHandle());
-  EXPECT_TRUE(publishResult.hasValue());
-  if (!publishResult.hasValue()) {
-    co_return;
-  }
+  auto publishResult =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(publishResult.hasValue());
   co_await serverSawPublish;
 
   serverHandle->unsubscribe();
@@ -910,8 +969,383 @@ CO_TEST_P_X(MoQSessionTest, PublishUnsubscribedBeforeReply) {
           std::move(publishResult.value().reply), std::chrono::seconds(1)));
   EXPECT_TRUE(reply.hasValue() && reply->hasError());
 
+  serverSession_->close(SessionCloseErrorCode::NO_ERROR);
   releaseReply->post();
   co_await rescheduleN(4);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The session closes while the reply to a PUBLISH is pending, and then the
+// subscriber unsubscribes. The consumer does not get publishDone.
+CO_TEST_P_X(MoQSessionTest, PublishClosedThenUnsubscribedBeforeReply) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
+  std::shared_ptr<SubscriptionHandle> serverHandle;
+  auto release = std::make_shared<folly::coro::Baton>();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber,
+      consumer,
+      release,
+      HeldReply::Ok,
+      sawPublish,
+      &serverHandle);
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  co_await sawPublish;
+
+  serverSession_->close(SessionCloseErrorCode::NO_ERROR);
+  serverHandle->unsubscribe();
+  release->post();
+  co_await rescheduleN(4);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The session closes while the reply to a PUBLISH is pending. The consumer
+// gets SESSION_CLOSED once the reply resolves.
+CO_TEST_P_X(MoQSessionTest, PublishConsumerEndsWhenSessionClosesBeforeReply) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
+  folly::coro::Baton consumerDone;
+  EXPECT_CALL(
+      *consumer,
+      publishDone(publishDoneWith(PublishDoneStatusCode::SESSION_CLOSED)))
+      .WillOnce([&](PublishDone) {
+        consumerDone.post();
+        return folly::unit;
+      });
+  auto release = std::make_shared<folly::coro::Baton>();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber, consumer, release, HeldReply::Ok, sawPublish);
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  co_await sawPublish;
+
+  serverSession_->close(SessionCloseErrorCode::NO_ERROR);
+  co_await rescheduleN(2);
+  EXPECT_FALSE(consumerDone.ready());
+
+  release->post();
+  co_await consumerDone;
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(MoQSessionTest, PublishConsumerEndsWhenReplyThrows) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
+  folly::coro::Baton consumerDone;
+  EXPECT_CALL(
+      *consumer,
+      publishDone(publishDoneWith(PublishDoneStatusCode::INTERNAL_ERROR)))
+      .WillOnce([&](PublishDone) {
+        consumerDone.post();
+        return folly::unit;
+      });
+  auto release = std::make_shared<folly::coro::Baton>();
+  release->post();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber, consumer, release, HeldReply::Throw, sawPublish);
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto reply = co_await std::move(result->reply);
+  CO_ASSERT_TRUE(reply.hasError());
+  EXPECT_EQ(reply.error().errorCode, PublishErrorCode::INTERNAL_ERROR);
+
+  co_await consumerDone;
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The session does not call the consumer after the application's own error
+// reply, even when the session closes later.
+CO_TEST_P_X(MoQSessionTest, PublishConsumerNotEndedByErrorReply) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
+  auto release = std::make_shared<folly::coro::Baton>();
+  release->post();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber, consumer, release, HeldReply::Error, sawPublish);
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto reply = co_await std::move(result->reply);
+  EXPECT_TRUE(reply.hasError());
+
+  serverSession_->close(SessionCloseErrorCode::NO_ERROR);
+  co_await rescheduleN(4);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The publisher sends PUBLISH_DONE right behind its PUBLISH, before the
+// subscriber replies. The consumer gets it after PUBLISH_OK goes out.
+CO_TEST_P_X(MoQSessionTest, PublishDoneBeforeReplyReachesConsumer) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = installableConsumer();
+  folly::coro::Baton consumerDone;
+  EXPECT_CALL(
+      *consumer,
+      publishDone(publishDoneWith(PublishDoneStatusCode::TRACK_ENDED)))
+      .WillOnce([&](PublishDone) {
+        consumerDone.post();
+        return folly::unit;
+      });
+  auto release = std::make_shared<folly::coro::Baton>();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber, consumer, release, HeldReply::Ok, sawPublish);
+  folly::coro::Baton serverGotPublishDone;
+  EXPECT_CALL(*serverSubscriberStatsCallback_, onPublishDone(_))
+      .WillOnce([&](PublishDoneStatusCode) { serverGotPublishDone.post(); });
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto initiated = std::move(result.value());
+  EXPECT_TRUE(
+      initiated.consumer->publishDone(getTrackEndedPublishDone({})).hasValue());
+  co_await sawPublish;
+  co_await serverGotPublishDone;
+  co_await rescheduleN(2);
+  EXPECT_FALSE(consumerDone.ready());
+
+  release->post();
+  auto reply = co_await std::move(initiated.reply);
+  EXPECT_TRUE(reply.hasValue());
+  co_await consumerDone;
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The publisher sends PUBLISH_DONE right behind its PUBLISH. A ready consumer
+// gets it before the reply resolves.
+CO_TEST_P_X(MoQSessionTest, PublishDoneBeforeHandlerReachesReadyConsumer) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = installableConsumer();
+  folly::coro::Baton consumerDone;
+  EXPECT_CALL(
+      *consumer,
+      publishDone(publishDoneWith(PublishDoneStatusCode::TRACK_ENDED)))
+      .WillOnce([&](PublishDone) {
+        consumerDone.post();
+        return folly::unit;
+      });
+  auto release = std::make_shared<folly::coro::Baton>();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber,
+      consumer,
+      release,
+      HeldReply::Ok,
+      sawPublish,
+      /*handleOut=*/nullptr,
+      /*consumerReady=*/true);
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto initiated = std::move(result.value());
+  EXPECT_TRUE(
+      initiated.consumer->publishDone(getTrackEndedPublishDone({})).hasValue());
+  co_await consumerDone;
+
+  release->post();
+  co_await rescheduleN(4);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// PUBLISH_DONE and a data stream reach the subscriber before its reply. The
+// consumer sees the stream open before PUBLISH_DONE, which counts it.
+CO_TEST_P_X(MoQSessionTest, PublishDoneBeforeReplyWaitsForItsStream) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  std::vector<std::string> events;
+  auto subgroup = std::make_shared<testing::NiceMock<MockSubgroupConsumer>>();
+  ON_CALL(*subgroup, object(_, _, _, _)).WillByDefault([&](auto&&...) {
+    events.emplace_back("object");
+    return folly::unit;
+  });
+  auto consumer = installableConsumer();
+  EXPECT_CALL(*consumer, beginSubgroup(0, 0, _, _)).WillOnce([&](auto&&...) {
+    events.emplace_back("beginSubgroup");
+    return subgroup;
+  });
+  folly::coro::Baton consumerDone;
+  EXPECT_CALL(
+      *consumer,
+      publishDone(publishDoneWith(PublishDoneStatusCode::TRACK_ENDED)))
+      .WillOnce([&](PublishDone) {
+        events.emplace_back("publishDone");
+        consumerDone.post();
+        return folly::unit;
+      });
+  auto release = std::make_shared<folly::coro::Baton>();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber, consumer, release, HeldReply::Ok, sawPublish);
+  folly::coro::Baton serverGotPublishDone;
+  EXPECT_CALL(*serverSubscriberStatsCallback_, onPublishDone(_))
+      .WillOnce([&](PublishDoneStatusCode) { serverGotPublishDone.post(); });
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto initiated = std::move(result.value());
+  co_await sawPublish;
+  auto publisherSubgroup = initiated.consumer->beginSubgroup(0, 0, 0);
+  CO_ASSERT_TRUE(publisherSubgroup.hasValue());
+  EXPECT_TRUE((*publisherSubgroup)
+                  ->object(
+                      0,
+                      moxygen::test::makeBuf(10),
+                      noExtensions(),
+                      /*finSubgroup=*/true)
+                  .hasValue());
+  EXPECT_TRUE(
+      initiated.consumer->publishDone(getTrackEndedPublishDone({})).hasValue());
+  co_await serverGotPublishDone;
+  co_await rescheduleN(2);
+  EXPECT_TRUE(events.empty());
+
+  release->post();
+  auto reply = co_await std::move(initiated.reply);
+  EXPECT_TRUE(reply.hasValue());
+  co_await consumerDone;
+  co_await rescheduleN(2);
+  CO_ASSERT_FALSE(events.empty());
+  EXPECT_EQ(events.front(), "beginSubgroup");
+  EXPECT_EQ(std::count(events.begin(), events.end(), "object"), 1);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The publisher's PUBLISH_DONE arrives before a reply that fails. The consumer
+// gets the publisher's status.
+CO_TEST_P_X(MoQSessionTest, PublishDoneBeforeFailedReplyReachesConsumer) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
+  folly::coro::Baton consumerDone;
+  EXPECT_CALL(
+      *consumer,
+      publishDone(publishDoneWith(PublishDoneStatusCode::TRACK_ENDED)))
+      .WillOnce([&](PublishDone) {
+        consumerDone.post();
+        return folly::unit;
+      });
+  auto release = std::make_shared<folly::coro::Baton>();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber, consumer, release, HeldReply::Throw, sawPublish);
+  folly::coro::Baton serverGotPublishDone;
+  EXPECT_CALL(*serverSubscriberStatsCallback_, onPublishDone(_))
+      .WillOnce([&](PublishDoneStatusCode) { serverGotPublishDone.post(); });
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto initiated = std::move(result.value());
+  co_await sawPublish;
+  EXPECT_TRUE(
+      initiated.consumer->publishDone(getTrackEndedPublishDone({})).hasValue());
+  co_await serverGotPublishDone;
+
+  release->post();
+  auto reply = co_await std::move(initiated.reply);
+  EXPECT_TRUE(reply.hasError());
+  co_await consumerDone;
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The session closes after the publisher's PUBLISH_DONE arrives and before the
+// reply resolves. The consumer gets the publisher's status.
+CO_TEST_P_X(MoQSessionTest, PublishDoneBeforeSessionCloseReachesConsumer) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  auto consumer = std::make_shared<testing::StrictMock<MockTrackConsumer>>();
+  folly::coro::Baton consumerDone;
+  EXPECT_CALL(
+      *consumer,
+      publishDone(publishDoneWith(PublishDoneStatusCode::TRACK_ENDED)))
+      .WillOnce([&](PublishDone) {
+        consumerDone.post();
+        return folly::unit;
+      });
+  auto release = std::make_shared<folly::coro::Baton>();
+  folly::coro::Baton sawPublish;
+  expectHeldPublish(
+      *serverSubscriber, consumer, release, HeldReply::Ok, sawPublish);
+  folly::coro::Baton serverGotPublishDone;
+  EXPECT_CALL(*serverSubscriberStatsCallback_, onPublishDone(_))
+      .WillOnce([&](PublishDoneStatusCode) { serverGotPublishDone.post(); });
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  EXPECT_TRUE(
+      result->consumer->publishDone(getTrackEndedPublishDone({})).hasValue());
+  co_await sawPublish;
+  co_await serverGotPublishDone;
+
+  serverSession_->close(SessionCloseErrorCode::NO_ERROR);
+  release->post();
+  co_await consumerDone;
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The peer's PUBLISH reuses the alias of a live subscription. The session
+// closes before the application sees the PUBLISH.
+CO_TEST_P_X(MoQSessionTest, PublishReusingLiveAliasClosesSession) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  // The client takes its first PUBLISH's alias from request ID 0.
+  const TrackAlias alias(0);
+  expectSubscribe(
+      [alias](auto sub, auto) -> TaskSubscribeResult {
+        auto ok = makeSubscribeOkResult(sub)->subscribeOk();
+        ok.trackAlias = alias;
+        co_return std::make_shared<MockSubscriptionHandle>(std::move(ok));
+      },
+      MoQControlCodec::Direction::CLIENT);
+  auto subscribed = std::make_shared<testing::NiceMock<MockTrackConsumer>>();
+  ON_CALL(*subscribed, setTrackAlias(_))
+      .WillByDefault(testing::Return(folly::unit));
+  auto subscription = co_await serverSession_->subscribe(
+      getSubscribe(kTestTrackName), subscribed);
+  CO_ASSERT_TRUE(subscription.hasValue());
+
+  struct CloseCallback : MoQSession::MoQSessionCloseCallback {
+    void onMoQSessionClosed(
+        SessionCloseErrorCode error,
+        folly::Optional<uint32_t>) override {
+      EXPECT_EQ(error, SessionCloseErrorCode::DUPLICATE_TRACK_ALIAS);
+      ++count;
+    }
+    size_t count{0};
+  } closeCallback;
+  serverSession_->setSessionCloseCallback(&closeCallback);
+  EXPECT_CALL(*serverSubscriber, publish(_, _)).Times(0);
+
+  auto result =
+      clientSession_->publish(heldPublishRequest(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  for (int i = 0; i < 10 && !serverSession_->isClosed(); ++i) {
+    co_await folly::coro::co_reschedule_on_current_executor;
+  }
+  EXPECT_EQ(closeCallback.count, 1);
+  serverSession_->setSessionCloseCallback(nullptr);
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 

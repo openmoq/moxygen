@@ -106,7 +106,9 @@ class Subscriber {
   struct PublishConsumerAndReplyTask {
     std::shared_ptr<TrackConsumer> consumer;
     folly::coro::Task<folly::Expected<PublishOk, PublishError>> reply;
-    // True if consumer can be used before reply completes.
+    // True if consumer can be used before reply completes. With false, the
+    // consumer gets publishDone after the reply finishes if the PUBLISH ended
+    // first, unless the reply returned an error or the handle unsubscribed.
     bool consumerReady{false};
   };
 
