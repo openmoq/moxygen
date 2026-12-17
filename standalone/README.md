@@ -74,6 +74,7 @@ use identical dependency versions.
 | `BUILD_PICOQUIC` | `OFF` | Build with picoquic transport support |
 | `MOXYGEN_USE_HABERDASHERY` | `ON` on x86_64/aarch64 Linux, else `OFF` | Use haberdashery for QUIC AES-128-GCM packet protection (x86_64 and aarch64 Linux) |
 | `HABERDASHERY_REV` | pinned commit | haberdashery revision fetched when `MOXYGEN_USE_HABERDASHERY` is on |
+| `MOXYGEN_PICO_FUSION` | `OFF` | Use picotls's fusion engine for picoquic's AES-128-GCM packet protection (x86_64 only) |
 
 ## Build Caching
 

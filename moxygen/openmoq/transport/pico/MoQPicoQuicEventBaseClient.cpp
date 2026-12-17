@@ -13,6 +13,7 @@
 #include <moxygen/MoQVersions.h>
 #include <moxygen/events/MoQFollyExecutorImpl.h>
 #include <moxygen/openmoq/transport/pico/PicoConnectionContext.h>
+#include <moxygen/openmoq/transport/pico/PicoFusion.h>
 #include <moxygen/openmoq/transport/pico/PicoQuicSocketHandler.h>
 #include <picoquic.h>
 #include <picoquic_bbr.h>
@@ -129,6 +130,7 @@ void MoQPicoQuicEventBaseClient::connect(const folly::SocketAddress& addr,
   const char* certRoot =
       certRootFile_.empty() ? nullptr : certRootFile_.c_str();
 
+  enablePicoFusion();
   impl_->quic = picoquic_create(
       1,        // max_nb_connections (client typically has one)
       nullptr,  // cert_file_name — not needed for client
