@@ -3331,6 +3331,101 @@ TEST_F(MoQForwarderTest, RequestUpdateOkAlwaysCarriesLargest) {
   EXPECT_EQ(okLargest(*ok), (AbsoluteLocation{11, 2}));
 }
 
+// Test: forward=1 from a subscriber that already forwards reports the current
+// Largest Object. It does not move the point where a joining FETCH ends.
+TEST_F(MoQForwarderTest, RepeatForwardReportsCurrentLargest) {
+  auto forwarder = std::make_shared<MoQForwarder>(
+      kFwdTestTrackName, AbsoluteLocation{10, 5});
+  auto subscriber =
+      addSubscriber(*forwarder, createMockSession(), createMockConsumer());
+  forwarder->updateLargest(11, 2);
+
+  auto ok = startForwardUpdate(subscriber, RequestID(2), true);
+  ASSERT_TRUE(ok.isReady());
+  EXPECT_EQ(okLargest(*std::move(ok).get()), (AbsoluteLocation{11, 2}));
+  EXPECT_EQ(subscriber->joiningLocation, (AbsoluteLocation{10, 5}));
+}
+
+// Test: forward=1 from a subscriber that already forwards waits for a pending
+// Largest and reports it.
+TEST_F(MoQForwarderTest, RepeatForwardWaitsForPendingLargest) {
+  auto forwarder = std::make_shared<MoQForwarder>(
+      kFwdTestTrackName, AbsoluteLocation{10, 5});
+  auto subscriber =
+      addSubscriber(*forwarder, createMockSession(), createMockConsumer());
+  auto pending = forwarder->addPendingLargest();
+
+  auto ok = startForwardUpdate(subscriber, RequestID(2), true);
+  EXPECT_FALSE(ok.isReady());
+
+  pending.complete(AbsoluteLocation{10, 8});
+  executor_.drain();
+  ASSERT_TRUE(ok.isReady());
+  EXPECT_EQ(okLargest(*std::move(ok).get()), (AbsoluteLocation{10, 8}));
+}
+
+// Test: a relay refuses the current group because its only subscriber waits for
+// the next one. For a subscriber that joins mid-group, the joining FETCH ends
+// where the live objects start.
+TEST_F(MoQForwarderTest, JoinAfterRefusalMeetsLiveObjects) {
+  struct RelayCallback : public MoQForwarder::Callback {
+    void onEmpty(MoQForwarder*) override {}
+    void forwardChanged(
+        MoQForwarder*,
+        bool forward,
+        MoQForwarder::LargestPromise largest) override {
+      RequestUpdate update;
+      update.requestID = RequestID(2);
+      update.existingRequestID = RequestID(0);
+      update.forward = forward;
+      auto ok = folly::coro::blockingWait(upstream->requestUpdate(update));
+      ASSERT_TRUE(ok.hasValue());
+      largest.complete(okLargest(*ok));
+    }
+    std::shared_ptr<MoQForwarder::Subscriber> upstream;
+  };
+  auto publisher = std::make_shared<MoQForwarder>(
+      kFwdTestTrackName, AbsoluteLocation{10, 5});
+  auto relay = std::make_shared<MoQForwarder>(
+      kFwdTestTrackName, AbsoluteLocation{10, 5});
+  addSubscriber(
+      *relay,
+      createMockSession(),
+      createMockConsumer(),
+      RequestID(1),
+      LocationFilter::relativeStart(0));
+  auto callback = std::make_shared<RelayCallback>();
+  callback->upstream = publisher->addSubscriber(
+      createMockSession()->sessionId(), /*forward=*/true, relay);
+  relay->setCallback(callback);
+  // Keeps the subgroup open after the relay refuses it.
+  addSubscriber(*publisher, createMockSession(), createSessionLikeConsumer());
+
+  auto subgroup = *publisher->beginSubgroup(10, 0, 0);
+  for (uint64_t id = 6; id <= 8; id++) {
+    EXPECT_TRUE(subgroup->object(id, test::makeBuf(10)).hasValue());
+  }
+  EXPECT_EQ(relay->largest(), (AbsoluteLocation{10, 6}));
+
+  auto session = createMockSession();
+  auto consumer = createMockConsumer();
+  auto live = createMockSubgroupConsumer();
+  EXPECT_CALL(*consumer, beginSubgroup(10, 0, _, _))
+      .WillOnce(Return(subgroupConsumerResult(live)));
+  EXPECT_CALL(*live, object(9, _, _, false)).WillOnce(Return(folly::unit));
+  addSubscriber(*relay, session, consumer, RequestID(3));
+  EXPECT_TRUE(subgroup->object(9, test::makeBuf(10)).hasValue());
+
+  auto range = relay->resolveJoiningFetch(
+      session->sessionId(),
+      JoiningFetch(RequestID(3), 0, FetchType::RELATIVE_JOINING));
+  ASSERT_TRUE(range.hasValue());
+  EXPECT_EQ(range->start, (AbsoluteLocation{10, 0}));
+  EXPECT_EQ(range->end, (AbsoluteLocation{10, 9}));
+
+  subgroup->reset(ResetStreamErrorCode::SESSION_CLOSED);
+}
+
 // Test: a subscriber that starts forwarding while a pending Largest from
 // addPendingLargest is outstanding joins at the reply's Largest.
 TEST_F(MoQForwarderResumeTest, PendingLargestHoldsNewSubscriber) {
