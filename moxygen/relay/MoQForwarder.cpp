@@ -1160,6 +1160,8 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
   if (!forwarder) {
     co_return ok;
   }
+  bool forwards = requestUpdate.forward.value_or(false);
+  bool resumes = forwards && !shouldForward;
   // Only update forward state if explicitly provided
   if (requestUpdate.forward.has_value()) {
     updateForwardState(*requestUpdate.forward);
@@ -1175,12 +1177,11 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
   // A later update can replace these during the wait.
   auto fillFilter = filter;
   auto fillPriority = priority;
-  // While a resume of this subscriber is pending, the gap ends at
-  // joiningLocation once the replies are applied. Otherwise it ends at
-  // largest(). The OK's Largest, a fill and any filter change resolve there.
-  bool forwards = requestUpdate.forward.value_or(false);
+  // When this subscriber resumes, the gap ends at joiningLocation once the
+  // replies are applied. Otherwise it ends at largest(). The OK's Largest, a
+  // fill and any filter change resolve there.
   bool resolvesLargest = forwards || requestUpdate.fill || requestUpdate.filter;
-  bool joining = shouldForward && awaitingResume;
+  bool joining = shouldForward && (resumes || awaitingResume);
   if (joining && resolvesLargest) {
     while (forwarder) {
       auto ready = forwarder->joiningLocationReady(*this);
@@ -1202,8 +1203,8 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
     }
   }
   // Every REQUEST_UPDATE_OK carries the Largest Object once the track has
-  // one. A forward update during a pending resume reports the end of the gap
-  // it can fetch. Others report the forwarder's, which joiningLocation lags.
+  // one. A forward update during a resume reports the end of the gap it can
+  // fetch. Others report the forwarder's, which joiningLocation lags.
   auto okLargest = joining && forwards && shouldForward && joiningLocation
       ? joiningLocation
       : (forwarder ? forwarder->largest() : std::nullopt);

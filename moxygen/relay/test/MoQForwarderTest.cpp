@@ -3424,6 +3424,8 @@ TEST_F(MoQForwarderTest, JoinAfterRefusalMeetsLiveObjects) {
   EXPECT_EQ(range->end, (AbsoluteLocation{10, 9}));
 
   subgroup->reset(ResetStreamErrorCode::SESSION_CLOSED);
+  // The callback holds the relay through its upstream subscription.
+  relay->setCallback(nullptr);
 }
 
 // Test: a subscriber that starts forwarding while a pending Largest from
