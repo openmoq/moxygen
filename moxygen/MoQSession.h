@@ -67,7 +67,6 @@ struct MoQSettings {
   std::chrono::milliseconds joiningDependencyTimeout{std::chrono::seconds(2)};
   // Joining FETCHes held while the SUBSCRIBE they reference is unseen.
   size_t maxDeferredJoiningFetches{16};
-  bool acceptRequestUpdatesAfterReceivedGoaway{false};
   bool closeOnControlStreamFailure{false};
   // Subgroups that may wait for peer uni stream credit. beginSubgroup fails
   // with BLOCKED past this limit.
@@ -239,12 +238,15 @@ class MoQSession : public Subscriber,
   const std::optional<SetupParameters>& getLocalSetupParams() const {
     return localSetupParams_;
   }
-  const std::optional<SetupParameters>& getPeerSetupParams() const {
+  // This and getMessageParameterExtensions are virtual so a mock session can
+  // report a peer without a SETUP exchange.
+  virtual const std::optional<SetupParameters>& getPeerSetupParams() const {
     return peerSetupParams_;
   }
   // The message parameters negotiated for this session; empty until both
   // SETUPs are known.
-  const MessageParameterExtensions& getMessageParameterExtensions() const {
+  virtual const MessageParameterExtensions& getMessageParameterExtensions()
+      const {
     return *messageParameterExtensions_;
   }
   // Accessor used by PublisherImpl and others
@@ -302,13 +304,16 @@ class MoQSession : public Subscriber,
 
   // Refuses new requests. Once the open requests end, waits up to
   // MoQSettings::drainFlushTimeout for the peer to ack everything written,
-  // then closes with NO_ERROR.
+  // then closes with NO_ERROR. A GOAWAY's timeout that passes first closes
+  // with GOAWAY_TIMEOUT.
   void drain();
 
   void close(
       SessionCloseErrorCode error,
       folly::Optional<uint32_t> wtError = folly::none);
 
+  // Before SETUP completes this closes the session, except from the server's
+  // CLIENT_SETUP callbacks, where it is held until SETUP completes.
   void goaway(Goaway goaway) override;
 
   // Draft-18 request-stream GOAWAY (per-request migration): ask the peer to
@@ -1274,12 +1279,13 @@ class MoQSession : public Subscriber,
       bool skipCheck,
       bool isNewRequest,
       bool parityMatters = true);
+  // After a GOAWAY in either direction. A REQUEST_UPDATE is not a new request.
   bool shouldRejectNewPeerRequestDueToGoaway() const;
+  RequestErrorCode goawayRequestErrorCode() const;
   bool shouldFailNewLocalRequestDueToGoaway() const;
   // The error for a new local request that must not start: the session is
-  // closed, or draining unless allowedWhileDraining, or got a GOAWAY.
-  std::optional<RequestError> refuseNewLocalRequest(
-      bool allowedWhileDraining = false) const;
+  // closed, draining, or got a GOAWAY.
+  std::optional<RequestError> refuseNewLocalRequest() const;
   uint8_t getRequestIDMultiplier() const {
     return 2;
   }
@@ -1693,7 +1699,8 @@ class MoQSession : public Subscriber,
   MoQTokenCache receiveTokenCache_;
 
  private:
-  class GoawayTimeoutCallback;
+  enum class DrainTimeout { Goaway, DrainFlush };
+  class DrainTimerCallback;
   class ControlStreamLossTimeoutCallback;
 
   // A data stream read loop that is waiting for an unknown track alias.  The
@@ -1727,9 +1734,9 @@ class MoQSession : public Subscriber,
   bool negotiateMessageParameters();
   void markSetupComplete();
   void pruneBufferedSubgroups(TrackAlias alias);
-  void scheduleGoawayTimeout(uint64_t timeoutMs);
-  void cancelGoawayTimeout();
-  void onGoawayTimeoutExpired();
+  void scheduleDrainTimer(uint64_t timeoutMs, DrainTimeout drainTimeout);
+  void cancelDrainTimer();
+  void onDrainTimerExpired(DrainTimeout drainTimeout);
   bool hasOpenRequests() const;
   bool egressIdle() const;
   void addPublisher(
@@ -1778,6 +1785,8 @@ class MoQSession : public Subscriber,
   std::vector<std::shared_ptr<MoQExtension>> extensions_;
   bool setupComplete_{false};
   folly::IntrusiveList<SetupWaiter, &SetupWaiter::hook> setupWaiters_;
+  bool inClientSetup_{false};
+  std::optional<Goaway> goawayAfterSetup_;
   bool peerControlStreamReceived_{false};
   struct BufferedUniStream {
     ReadHandleRef readHandle;
@@ -1808,7 +1817,7 @@ class MoQSession : public Subscriber,
   // Cached transport info to avoid expensive getTransportInfo calls
   mutable quic::TransportInfo cachedTransportInfo_;
   mutable std::chrono::steady_clock::time_point lastTransportInfoUpdate_{};
-  std::unique_ptr<GoawayTimeoutCallback> goawayTimeout_;
+  std::unique_ptr<DrainTimerCallback> drainTimer_;
   std::unique_ptr<ControlStreamLossTimeoutCallback> controlStreamLossTimeout_;
   std::optional<CloseResult> closeResult_;
   bool closed_{false};

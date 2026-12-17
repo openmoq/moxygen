@@ -1,0 +1,51 @@
+Once a stream's FIN is buffered, the QUIC stream is finished and usually
+removed. Reading the last data then called resumeRead on it and logged the
+failure as an error. Make recvBytesAvail return 0 after the FIN, which skips
+the resume, and include the error code in the log line.
+
+diff --git a/proxygen/lib/http/webtransport/QuicWtSession.cpp b/proxygen/lib/http/webtransport/QuicWtSession.cpp
+index 10158a3f69..a521479964 100644
+--- a/proxygen/lib/http/webtransport/QuicWtSession.cpp
++++ b/proxygen/lib/http/webtransport/QuicWtSession.cpp
+@@ -522,7 +522,8 @@ void QuicWtSessionBase::maybeResumeIngress(
+   if (sm_.recvBytesAvail(handle) > 0) {
+     XLOG(DBG4) << __func__ << "; id=" << id;
+     auto res = quicSocket_->resumeRead(id);
+-    XLOG_IF(ERR, res.hasError()) << __func__ << "; err id=" << id;
++    XLOG_IF(ERR, res.hasError())
++        << __func__ << "; err id=" << id << "; err=" << res.error();
+   }
+ }
+ 
+diff --git a/proxygen/lib/http/webtransport/WtStreamManager.cpp b/proxygen/lib/http/webtransport/WtStreamManager.cpp
+index 2513a5a7e9..f4a09b5986 100644
+--- a/proxygen/lib/http/webtransport/WtStreamManager.cpp
++++ b/proxygen/lib/http/webtransport/WtStreamManager.cpp
+@@ -688,9 +688,10 @@ void WtStreamManager::setWriteCb(WtWriteHandle& wh,
+ 
+ uint64_t WtStreamManager::recvBytesAvail(
+     const WtReadHandle& rh) const noexcept {
+-  return std::min(
+-      connRecvFc_.getAvailable(),
+-      static_cast<const ReadHandle&>(rh).streamRecvFc_.getAvailable());
++  const auto& handle = static_cast<const ReadHandle&>(rh);
++  return handle.ingress_.fin ? 0
++                             : std::min(connRecvFc_.getAvailable(),
++                                        handle.streamRecvFc_.getAvailable());
+ }
+ 
+ uint64_t WtStreamManager::streamBytesReceived(
+diff --git a/proxygen/lib/http/webtransport/WtStreamManager.h b/proxygen/lib/http/webtransport/WtStreamManager.h
+index 6c58282042..8ca0c3146c 100644
+--- a/proxygen/lib/http/webtransport/WtStreamManager.h
++++ b/proxygen/lib/http/webtransport/WtStreamManager.h
+@@ -231,7 +231,8 @@ struct WtStreamManager {
+   };
+   void setWriteCb(WtWriteHandle& wh, WriteCallback* wcb) noexcept;
+ 
+-  // returns min(recv_conn_fc_avail, recv_stream_fc_avail)
++  // returns min(recv_conn_fc_avail, recv_stream_fc_avail), or 0 once fin has
++  // been enqueued
+   [[nodiscard]] uint64_t recvBytesAvail(const WtReadHandle& rh) const noexcept;
+ 
+   // Returns total bytes enqueued on the stream's receive side (i.e. the
