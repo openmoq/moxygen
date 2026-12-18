@@ -3523,25 +3523,28 @@ MoQSession::PendingRequestState::setError(
 using folly::coro::co_awaitTry;
 using folly::coro::co_error;
 
-class MoQSession::GoawayTimeoutCallback : public quic::QuicTimerCallback {
+class MoQSession::DrainTimerCallback : public quic::QuicTimerCallback {
  public:
-  explicit GoawayTimeoutCallback(MoQSession& session) : session_(session) {}
+  DrainTimerCallback(MoQSession& session, DrainTimeout drainTimeout)
+      : session_(session), drainTimeout_(drainTimeout) {}
 
   void timeoutExpired() noexcept override {
     auto weakSession = session_.weak_from_this();
-    session_.exec_->add([weakSession = std::move(weakSession)]() mutable {
+    session_.exec_->add([weakSession = std::move(weakSession),
+                         drainTimeout = drainTimeout_]() mutable {
       if (auto session = weakSession.lock()) {
-        session->onGoawayTimeoutExpired();
+        session->onDrainTimerExpired(drainTimeout);
       }
     });
   }
 
   void callbackCanceled() noexcept override {
-    XLOG(DBG4) << "GOAWAY timeout canceled sess=" << &session_;
+    XLOG(DBG4) << "Drain timer canceled sess=" << &session_;
   }
 
  private:
   MoQSession& session_;
+  const DrainTimeout drainTimeout_;
 };
 
 class MoQSession::ControlStreamLossTimeoutCallback
@@ -3626,7 +3629,7 @@ MoQSession::~MoQSession() {
 }
 
 void MoQSession::cleanup() {
-  cancelGoawayTimeout();
+  cancelDrainTimer();
   if (auto timeout = std::exchange(controlStreamLossTimeout_, nullptr)) {
     timeout->cancelTimerCallback();
   }
@@ -3932,11 +3935,14 @@ void MoQSession::goaway(Goaway goaway) {
   if (!draining_) {
     // GOAWAY is a control message, which may only follow SETUP.
     if (!setupComplete_) {
+      if (inClientSetup_) {
+        goawayAfterSetup_ = std::move(goaway);
+        return;
+      }
       close(SessionCloseErrorCode::NO_ERROR);
       return;
     }
     const auto majorVersion = getDraftMajorVersion(negotiatedVersion_);
-    const bool draft18OrLater = majorVersion >= 18;
     if (majorVersion >= 18 && majorVersion < 22) {
       goaway.requestID = RequestID(nextPeerRequestIDForGoaway_);
     } else if (majorVersion >= 22) {
@@ -3947,8 +3953,9 @@ void MoQSession::goaway(Goaway goaway) {
       MOQ_SESSION_ERROR("writeGoaway failed");
       return;
     }
-    if (draft18OrLater && goaway.timeout > 0) {
-      scheduleGoawayTimeout(goaway.timeout);
+    // Draft 16 does not send the timeout, but the session still closes at it.
+    if (goaway.timeout > 0) {
+      scheduleDrainTimer(goaway.timeout, DrainTimeout::Goaway);
     }
     controlWriteEvent_.signal();
     drain();
@@ -4027,12 +4034,13 @@ void MoQSession::checkForCloseOnDrain() {
     close(SessionCloseErrorCode::NO_ERROR);
     return;
   }
-  // The GOAWAY timer bounds the flush, and a sooner GOAWAY deadline still
+  // The drain timer bounds the flush, and a sooner GOAWAY deadline still
   // applies.
-  if (!goawayTimeout_ || !goawayTimeout_->isTimerCallbackScheduled() ||
-      goawayTimeout_->getTimerCallbackTimeRemaining() >
+  if (!drainTimer_ || !drainTimer_->isTimerCallbackScheduled() ||
+      drainTimer_->getTimerCallbackTimeRemaining() >
           moqSettings_.drainFlushTimeout) {
-    scheduleGoawayTimeout(moqSettings_.drainFlushTimeout.count());
+    scheduleDrainTimer(
+        moqSettings_.drainFlushTimeout.count(), DrainTimeout::DrainFlush);
   }
   egressTracker_->setOnIdle([this] {
     if (egressIdle()) {
@@ -4045,23 +4053,25 @@ bool MoQSession::egressIdle() const {
   return controlWriteBuf_.empty() && egressTracker_->pending() == 0;
 }
 
-void MoQSession::scheduleGoawayTimeout(uint64_t timeoutMs) {
-  cancelGoawayTimeout();
-  goawayTimeout_ = std::make_unique<GoawayTimeoutCallback>(*this);
-  auto* callback = goawayTimeout_.get();
+void MoQSession::scheduleDrainTimer(
+    uint64_t timeoutMs,
+    DrainTimeout drainTimeout) {
+  cancelDrainTimer();
+  drainTimer_ = std::make_unique<DrainTimerCallback>(*this, drainTimeout);
+  auto* callback = drainTimer_.get();
   const auto maxTimeout = std::chrono::milliseconds::max();
   const auto timeout = timeoutMs > static_cast<uint64_t>(maxTimeout.count())
       ? maxTimeout
       : std::chrono::milliseconds(timeoutMs);
-  XLOG(DBG1) << "Scheduling GOAWAY timeout timeoutMs=" << timeout.count()
+  XLOG(DBG1) << "Scheduling drain timer timeoutMs=" << timeout.count()
              << " sess=" << this;
   exec_->scheduleTimeout(callback, timeout);
 }
 
-void MoQSession::cancelGoawayTimeout() {
-  if (goawayTimeout_) {
-    goawayTimeout_->cancelTimerCallback();
-    goawayTimeout_.reset();
+void MoQSession::cancelDrainTimer() {
+  if (drainTimer_) {
+    drainTimer_->cancelTimerCallback();
+    drainTimer_.reset();
   }
 }
 
@@ -4151,20 +4161,22 @@ MoQSession::PublisherImpl::~PublisherImpl() {
   cancelGoawayResetTimer();
 }
 
-void MoQSession::onGoawayTimeoutExpired() {
+void MoQSession::onDrainTimerExpired(DrainTimeout drainTimeout) {
   if (closed_ || !draining_) {
     return;
   }
-  if (drainFlushing_) {
+  if (drainFlushing_ && drainTimeout == DrainTimeout::DrainFlush) {
     XLOG(DBG1) << "Drain timed out waiting for acks sess=" << this;
     close(SessionCloseErrorCode::NO_ERROR);
     return;
   }
-  if (!hasOpenRequests()) {
+  if (!drainFlushing_ && !hasOpenRequests()) {
     checkForCloseOnDrain();
     return;
   }
-  XLOG(DBG1) << "GOAWAY timeout expired with open requests sess=" << this;
+  // Also during the ack wait: the drain did not finish by the GOAWAY timeout.
+  XLOG(DBG1) << "GOAWAY timeout expired sess=" << this
+             << " openRequests=" << hasOpenRequests();
   close(SessionCloseErrorCode::GOAWAY_TIMEOUT);
 }
 
@@ -4455,6 +4467,16 @@ void MoQSession::onServerSetup(Setup serverSetup) {
 void MoQSession::onClientSetup(Setup clientSetup) {
   XCHECK(dir_ == MoQControlCodec::Direction::SERVER);
   XLOG(DBG1) << __func__ << " sess=" << this;
+  inClientSetup_ = true;
+  // Request streams wait for SETUP and resume on the executor, so this
+  // GOAWAY precedes every request.
+  auto sendGoawayAfterSetup = folly::makeGuard([this] {
+    inClientSetup_ = false;
+    auto held = std::exchange(goawayAfterSetup_, std::nullopt);
+    if (held && setupComplete_ && !closed_) {
+      goaway(std::move(*held));
+    }
+  });
 
   auto moqtImplementation = getMoQTImplementationIfPresent(clientSetup.params);
   if (moqtImplementation) {
@@ -5828,7 +5850,7 @@ void MoQSession::onSubscribeImpl(
     XLOG(DBG1) << "Rejecting subscribe request, GOAWAY/draining sess=" << this;
     subscribeError(
         {subscribeRequest.requestID,
-         SubscribeErrorCode::GOING_AWAY,
+         goawayRequestErrorCode(),
          "Session going away"},
         *replyContext);
     return;
@@ -5933,6 +5955,15 @@ folly::coro::Task<void> MoQSession::handleSubscribe(
   //// publishHandler_
   params.eraseAllParamsOfType(TrackRequestParamKey::DELIVERY_TIMEOUT);
 
+  // The application can clear the handler while this request is queued.
+  if (!publishHandler_) {
+    subscribeError(
+        {requestID,
+         SubscribeErrorCode::INTERNAL_ERROR,
+         "No publisher callback set"},
+        *replyContext);
+    co_return;
+  }
   auto token = co_await folly::coro::co_current_cancellation_token;
   // Must run before subscribe(). The handler of a FETCH held for this
   // SUBSCRIBE is suspended on the dependency's future, so it resumes through
@@ -6125,17 +6156,6 @@ void MoQSession::onRequestUpdate(RequestUpdate requestUpdate) {
 
   // The update's own ID opens no request, so nothing else retires it.
   retireRequestID(/*signalWriteLoop=*/true);
-
-  if (shouldRejectNewPeerRequestDueToGoaway() &&
-      !(moqSettings_.acceptRequestUpdatesAfterReceivedGoaway && !draining_ &&
-        pubTracks_.contains(existingRequestID))) {
-    XLOG(DBG1) << "Rejecting request update, GOAWAY/draining sess=" << this;
-    requestUpdateError(
-        RequestError{
-            requestID, RequestErrorCode::GOING_AWAY, "Session going away"},
-        existingRequestID);
-    return;
-  }
 
   if (closeSessionIfRequestIDInvalid(existingRequestID, false, false, false)) {
     return;
@@ -6562,13 +6582,6 @@ class MoQSession::ReceiverSubscriptionHandle
     }
 
     requestUpdate.existingRequestID = subscribeOk_->requestID;
-    if (session->shouldFailNewLocalRequestDueToGoaway()) {
-      co_return folly::makeUnexpected(
-          RequestError{
-              MoQSession::failedLocalRequestID(),
-              RequestErrorCode::GOING_AWAY,
-              "Session received GOAWAY"});
-    }
     requestUpdate.requestID = session->getNextRequestID();
 
     // The update's fill is named by the update's request ID, so file its
@@ -6665,9 +6678,7 @@ void MoQSession::onPublishImpl(
     XLOG(DBG1) << "Rejecting publish request, GOAWAY/draining sess=" << this;
     publishError(
         PublishError{
-            publish.requestID,
-            PublishErrorCode::GOING_AWAY,
-            "Session going away"},
+            publish.requestID, goawayRequestErrorCode(), "Session going away"},
         *replyContext);
     return;
   }
@@ -6769,6 +6780,13 @@ folly::coro::Task<void> MoQSession::handlePublish(
       PublishError{requestID, PublishErrorCode::INTERNAL_ERROR, ""};
   auto token = co_await folly::coro::co_current_cancellation_token;
 
+  // The application can clear the handler while this request is queued.
+  if (!subscribeHandler_) {
+    publishErr.errorCode = PublishErrorCode::NOT_SUPPORTED;
+    publishErr.reasonPhrase = "Not a subscriber";
+    publishError(publishErr, *replyContext);
+    co_return;
+  }
   try {
     // Call publish handler synchronously (now returns PublishResult)
     auto publishResult =
@@ -7138,7 +7156,7 @@ void MoQSession::onFetchImpl(
   if (shouldRejectNewPeerRequestDueToGoaway()) {
     XLOG(DBG1) << "Rejecting fetch request, GOAWAY/draining sess=" << this;
     fetchError(
-        {fetch.requestID, FetchErrorCode::GOING_AWAY, "Session going away"},
+        {fetch.requestID, goawayRequestErrorCode(), "Session going away"},
         *replyContext);
     return;
   }
@@ -7394,9 +7412,7 @@ void MoQSession::onTrackStatusImpl(
     XLOG(DBG1) << "Rejecting track status request, GOAWAY/draining sess="
                << this;
     trackStatusError(
-        {trackStatus.requestID,
-         TrackStatusErrorCode::GOING_AWAY,
-         "Session going away"},
+        {trackStatus.requestID, goawayRequestErrorCode(), "Session going away"},
         *replyContext);
     return;
   }
@@ -7424,6 +7440,16 @@ folly::coro::Task<void> MoQSession::handleTrackStatus(
   const bool sendTrackProperties =
       getDraftMajorVersion(getNegotiatedVersion()) < 22 ||
       trackStatus.includeProperties;
+  // The application can clear the handler while this request is queued.
+  if (!publishHandler_) {
+    trackStatusError(
+        {trackStatus.requestID,
+         TrackStatusErrorCode::INTERNAL_ERROR,
+         "No publisher callback set"},
+        *replyContext);
+    retireRequestID(/*signalWriteLoop=*/false);
+    co_return;
+  }
   auto token = co_await folly::coro::co_current_cancellation_token;
   auto trackStatusResult =
       co_await co_awaitTry(publishHandler_->trackStatus(trackStatus));
@@ -8417,8 +8443,7 @@ void MoQSession::requestUpdateOk(
               << existingRequestID << " sess=" << this;
     return;
   }
-  auto res = ctx->writer().writeRequestOk(
-      ctx->writeBuf(), requestOk, FrameType::REQUEST_OK);
+  auto res = ctx->writer().writeRequestUpdateOk(ctx->writeBuf(), requestOk);
   if (!res) {
     MOQ_SESSION_ERROR("writeRequestOk for REQUEST_UPDATE failed");
     return;
@@ -9022,10 +9047,13 @@ folly::coro::Task<void> MoQSession::handlePreSetupUniStream(
     co_await std::move(loop);
   } else if (setupComplete_) {
     // Setup already completed while we were reading — dispatch directly
-    co_await dataStreamReadLoop(
+    // With GCC 11, a StreamData temporary inside the co_await expression
+    // corrupted its IOBuf, so the task is created first.
+    auto loop = dataStreamReadLoop(
         std::move(session),
         std::move(readHandle),
         proxygen::WebTransport::StreamData{readBuf.move(), fin});
+    co_await std::move(loop);
   } else {
     // Data stream arrived before setup - buffer it
     static constexpr size_t kMaxBufferedPreSetupUniStreams = 100;
@@ -9432,15 +9460,17 @@ bool MoQSession::closeSessionIfRequestIDInvalid(
 }
 
 bool MoQSession::shouldRejectNewPeerRequestDueToGoaway() const {
-  if (receivedGoaway_) {
-    return true;
-  }
-  return draining_ && getDraftMajorVersion(negotiatedVersion_) >= 18;
+  return receivedGoaway_ || draining_;
 }
 
-std::optional<RequestError> MoQSession::refuseNewLocalRequest(
-    bool allowedWhileDraining) const {
-  if (closed_ || (draining_ && !allowedWhileDraining)) {
+RequestErrorCode MoQSession::goawayRequestErrorCode() const {
+  return hasGoingAwayRequestError(negotiatedVersion_)
+      ? RequestErrorCode::GOING_AWAY
+      : RequestErrorCode::INTERNAL_ERROR;
+}
+
+std::optional<RequestError> MoQSession::refuseNewLocalRequest() const {
+  if (closed_ || draining_) {
     return RequestError{
         failedLocalRequestID(),
         RequestErrorCode::INTERNAL_ERROR,
@@ -9497,7 +9527,7 @@ std::optional<std::string> MoQSession::getMoQTImplementationIfPresent(
 
 /*static*/
 std::string MoQSession::getMoQTImplementationString(uint64_t version) {
-  return fmt::format("Meta moxygen draft-{}", getDraftMajorVersion(version));
+  return fmt::format("openmoq moxygen draft-{}", getDraftMajorVersion(version));
 }
 
 uint64_t MoQSession::getMaxAuthTokenCacheSizeIfPresent(
@@ -9610,7 +9640,7 @@ void MoQSession::onPublishNamespaceImpl(
     publishNamespaceError(
         PublishNamespaceError{
             publishNamespace.requestID,
-            PublishNamespaceErrorCode::GOING_AWAY,
+            goawayRequestErrorCode(),
             "Session going away"},
         *replyContext);
     return;
@@ -9717,7 +9747,7 @@ void MoQSession::onSubscribeNamespaceImpl(
     subscribeNamespaceError(
         SubscribeNamespaceError{
             subscribeNamespace.requestID,
-            SubscribeNamespaceErrorCode::GOING_AWAY,
+            goawayRequestErrorCode(),
             "Session going away"},
         *replyContext);
     return;
