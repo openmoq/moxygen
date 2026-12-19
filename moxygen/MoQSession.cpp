@@ -3957,6 +3957,7 @@ void MoQSession::goaway(Goaway goaway) {
     if (goaway.timeout > 0) {
       scheduleDrainTimer(goaway.timeout, DrainTimeout::Goaway);
     }
+    sentNewSessionUri_ = !goaway.newSessionUri.empty();
     controlWriteEvent_.signal();
     drain();
   }
@@ -4030,7 +4031,8 @@ void MoQSession::checkForCloseOnDrain() {
     return;
   }
   drainFlushing_ = true;
-  if (moqSettings_.drainFlushTimeout.count() == 0 || egressIdle()) {
+  if (moqSettings_.drainFlushTimeout.count() == 0 ||
+      (egressIdle() && !sentNewSessionUri_)) {
     close(SessionCloseErrorCode::NO_ERROR);
     return;
   }
@@ -4041,6 +4043,9 @@ void MoQSession::checkForCloseOnDrain() {
           moqSettings_.drainFlushTimeout) {
     scheduleDrainTimer(
         moqSettings_.drainFlushTimeout.count(), DrainTimeout::DrainFlush);
+  }
+  if (sentNewSessionUri_) {
+    return;
   }
   egressTracker_->setOnIdle([this] {
     if (egressIdle()) {
@@ -4166,7 +4171,9 @@ void MoQSession::onDrainTimerExpired(DrainTimeout drainTimeout) {
     return;
   }
   if (drainFlushing_ && drainTimeout == DrainTimeout::DrainFlush) {
-    XLOG(DBG1) << "Drain timed out waiting for acks sess=" << this;
+    XLOG(DBG1) << "Drain timed out waiting for "
+               << (sentNewSessionUri_ ? "the peer to close" : "acks")
+               << " sess=" << this;
     close(SessionCloseErrorCode::NO_ERROR);
     return;
   }
