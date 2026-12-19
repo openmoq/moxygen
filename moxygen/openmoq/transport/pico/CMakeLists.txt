@@ -2,6 +2,7 @@
 # Used by all variants (native server, evb server, evb client).
 moxygen_add_library(openmoq_pico_base
   SRCS
+    PicoFusion.cpp
     PicoWebTransportBase.cpp
     PicoQuicWebTransport.cpp
   EXPORTED_DEPS
@@ -36,6 +37,18 @@ if(TARGET picohttp-core)
   target_include_directories(openmoq_pico_base PUBLIC
     $<BUILD_INTERFACE:${picoquic_SOURCE_DIR}/picohttp>)
   target_link_libraries(openmoq_pico_base PUBLIC picoquic::picohttp-core)
+endif()
+
+if(MOXYGEN_PICO_FUSION)
+  # picoquic builds picotls without fusion. These flags apply to fusion.c alone;
+  # PicoFusion.cpp checks the CPU before any of it runs.
+  set(_fusion_src ${picotls_SOURCE_DIR}/lib/fusion.c)
+  set_source_files_properties(${_fusion_src} PROPERTIES
+    COMPILE_OPTIONS "-w;-mavx2;-maes;-mpclmul;-mvaes;-mvpclmulqdq")
+  target_sources(openmoq_pico_base PRIVATE ${_fusion_src})
+  target_include_directories(openmoq_pico_base PRIVATE
+    ${picotls_SOURCE_DIR}/include)
+  target_compile_definitions(openmoq_pico_base PRIVATE MOXYGEN_PICO_FUSION)
 endif()
 
 # XLog sink: routes picoquic's internal C-side log events into folly XLOG.
