@@ -372,6 +372,7 @@ void MoQBroadcast::serveFill(
     std::shared_ptr<TrackConsumer> consumer,
     Fetch fetch) {
   serveFillFromFetch(
+      loopExecutor_,
       [self = shared_from_this()](
           Fetch fetch, std::shared_ptr<FetchConsumer> fill) {
         return self->fetch(std::move(fetch), std::move(fill));
@@ -420,7 +421,7 @@ void MoQBroadcast::removeSubscriber(
   // Drop the session from every forwarder (the catalog is just another track);
   // each forwarder that goes empty fires onEmpty -> deferred reap.
   for (auto& [name, stack] : mediaTracks_) {
-    stack->forwarder->removeSubscriber(sessionId, std::nullopt, reason);
+    stack->forwarder->removeSession(sessionId, std::nullopt, reason);
   }
 }
 

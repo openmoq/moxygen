@@ -635,14 +635,12 @@ folly::coro::Task<void> MoQRelay::publishToSession(
     bool includeProperties,
     std::optional<TrackRequestParameters> subscribeTracksSettings) {
   const auto fullTrackName = forwarder->fullTrackName();
-  auto subscriber = forwarder->addSubscriber(session->sessionId(), forward);
+  auto subscriber = forwarder->makeSubscriber(session->sessionId(), forward);
   if (!subscriber) {
-    XLOG(ERR) << "Subscribe failed: addSubscriber returned null for "
+    XLOG(ERR) << "Subscribe failed: makeSubscriber returned null for "
               << fullTrackName;
     co_return;
   }
-  XLOG(DBG4) << "added subscriber for ftn=" << fullTrackName;
-  auto guard = folly::makeGuard([subscriber] { subscriber->unsubscribe(); });
 
   auto publishRequest = subscriber->getPublishRequest();
   if (subscribeTracksSettings.has_value()) {
@@ -664,7 +662,17 @@ folly::coro::Task<void> MoQRelay::publishToSession(
     }
     co_return;
   }
-  subscriber->trackConsumer = std::move(pubInitial->consumer);
+  if (!forwarder->addSubscriber(
+          subscriber, pubInitial->requestID, pubInitial->consumer)) {
+    pubInitial->consumer->publishDone(
+        {pubInitial->requestID,
+         PublishDoneStatusCode::INTERNAL_ERROR,
+         0,
+         "failed to add subscriber"});
+    co_return;
+  }
+  XLOG(DBG4) << "added subscriber for ftn=" << fullTrackName;
+  auto guard = folly::makeGuard([subscriber] { subscriber->unsubscribe(); });
   auto pubResult = co_await co_awaitTry(std::move(pubInitial->reply));
   if (pubResult.hasException()) {
     XLOG(ERR) << "Publish failed err=" << pubResult.exception().what();
@@ -2133,8 +2141,14 @@ void MoQRelay::fillRequested(
     MoQForwarder* /*forwarder*/,
     std::shared_ptr<TrackConsumer> consumer,
     Fetch fetch) {
+  auto session = MoQSession::getRequestSession();
+  if (!session) {
+    XLOG(ERR) << "Fill requested outside a session id=" << fetch.requestID;
+    return;
+  }
   serveFillFromFetch(
-      [self = shared_from_this(), session = MoQSession::getRequestSession()](
+      session->getExecutor(),
+      [self = shared_from_this(), session](
           Fetch fetch, std::shared_ptr<FetchConsumer> fill) {
         return self->fetch(session, std::move(fetch), std::move(fill));
       },

@@ -170,6 +170,19 @@ class MoQForwarder : public TrackConsumer {
       return group == other.group && subgroup == other.subgroup;
     }
   };
+  struct SubscriberKey {
+    SessionId sessionId;
+    RequestID requestID;
+    struct hash {
+      size_t operator()(const SubscriberKey& key) const {
+        return folly::hash::hash_combine(
+            key.sessionId.value, key.requestID.value);
+      }
+    };
+    bool operator==(const SubscriberKey& other) const {
+      return sessionId == other.sessionId && requestID == other.requestID;
+    }
+  };
   class SubgroupForwarder;
   struct Subscriber : public Publisher::SubscriptionHandle {
     using SubgroupConsumerMap = folly::F14FastMap<
@@ -286,17 +299,33 @@ class MoQForwarder : public TrackConsumer {
     void resolveStart(std::optional<AbsoluteLocation> largest);
   };
 
-  using SubscriberMap = folly::
-      F14FastMap<SessionId, std::shared_ptr<Subscriber>, SessionId::hash>;
+  using SubscriberMap = folly::F14FastMap<
+      SubscriberKey,
+      std::shared_ptr<Subscriber>,
+      SubscriberKey::hash>;
 
   [[nodiscard]] bool empty() const {
     return subscribers_.empty();
   }
 
-  std::shared_ptr<Subscriber> findSubscriber(SessionId sessionId) const {
-    auto it = subscribers_.find(sessionId);
+  std::shared_ptr<Subscriber> findSubscriber(
+      SessionId sessionId,
+      RequestID requestID) const {
+    auto it = subscribers_.find(SubscriberKey{sessionId, requestID});
     return it == subscribers_.end() ? nullptr : it->second;
   }
+
+  bool hasSubscriber(SessionId sessionId) const;
+
+  // Moves a subscriber added under kAutoRequestID to its PUBLISH's request ID,
+  // for a caller that learns the ID only from PUBLISH_OK.
+  bool setRequestID(
+      const std::shared_ptr<Subscriber>& subscriber,
+      RequestID requestID);
+
+  // Removal callbacks can remove other subscribers, so callers iterate this
+  // copy.
+  std::vector<RequestID> sessionRequestIDs(SessionId sessionId) const;
 
   // subReq's request ID becomes the subscriber's alias, so it has to be a
   // request ID of sessionId's session.
@@ -305,18 +334,25 @@ class MoQForwarder : public TrackConsumer {
       const SubscribeRequest& subReq,
       std::shared_ptr<TrackConsumer> consumer);
 
-  std::shared_ptr<MoQForwarder::Subscriber> addSubscriber(
+  // For a PUBLISH, whose handle has to exist before the session assigns the
+  // request ID. The subscriber receives nothing until it is added.
+  std::shared_ptr<MoQForwarder::Subscriber> makeSubscriber(
       SessionId sessionId,
       bool forward);
 
   // A passive subscriber receives objects but does not count toward
   // forwardChanged or onEmpty. A subscriber without a session takes its id
-  // from MoQSession::makeSessionId().
+  // from MoQSession::makeSessionId(). Its request ID is 0.
   std::shared_ptr<MoQForwarder::Subscriber> addSubscriber(
       SessionId sessionId,
       bool forward,
       std::shared_ptr<TrackConsumer> consumer,
       bool passive = false);
+
+  bool addSubscriber(
+      const std::shared_ptr<Subscriber>& subscriber,
+      RequestID requestID,
+      std::shared_ptr<TrackConsumer> consumer);
 
   folly::Expected<SubscribeRange, FetchError> resolveJoiningFetch(
       SessionId sessionId,
@@ -326,12 +362,20 @@ class MoQForwarder : public TrackConsumer {
   // open subgroups. Calls removeSubscriber() if no subgroups are open.
   void drainSubscriber(
       SessionId sessionId,
+      RequestID requestID,
       PublishDone pubDone,
       const std::string& callsite);
 
-  // Immediately removes a session - resets all open subgroups and removes
+  // Immediately removes a subscriber - resets all open subgroups and removes
   // from subscribers map
   void removeSubscriber(
+      SessionId sessionId,
+      RequestID requestID,
+      std::optional<PublishDone> pubDone,
+      const std::string& callsite);
+
+  // Removes every subscriber of sessionId, as removeSubscriber does.
+  void removeSession(
       SessionId sessionId,
       std::optional<PublishDone> pubDone,
       const std::string& callsite);
@@ -576,9 +620,9 @@ class MoQForwarder : public TrackConsumer {
       std::optional<PublishDone> pubDone,
       const std::string& callsite);
 
-  void replaceSubscriber(
-      SubscriberMap::iterator subIt,
-      std::shared_ptr<Subscriber> subscriber);
+  bool insertSubscriber(const std::shared_ptr<Subscriber>& subscriber);
+
+  void removeOtherSessionSubscribers(const Subscriber& subscriber);
 
   // Handles errors on a subgroup for a specific subscriber.
   // Soft errors (CANCELLED - from STOP_SENDING or delivery timeout) tombstone

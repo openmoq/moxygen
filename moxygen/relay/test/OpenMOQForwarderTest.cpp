@@ -143,7 +143,7 @@ TEST_F(OpenMOQForwarderTest, SubscribeRequestSubscriberIsPinned) {
   EXPECT_TRUE(subscriber->isPinned());
 
   // The PUBLISH path leaves pinning to the caller.
-  auto published = forwarder->addSubscriber(
+  auto published = forwarder->makeSubscriber(
       createMockSession()->sessionId(), /*forward=*/true);
   ASSERT_NE(published, nullptr);
   EXPECT_FALSE(published->isPinned());
@@ -167,9 +167,13 @@ TEST_F(OpenMOQForwarderTest, GetSubscriberFindsBySessionId) {
   auto channelHandle = forwarder->addSubscriber(
       channelId, /*forward=*/true, createMockConsumer());
 
-  EXPECT_EQ(forwarder->findSubscriber(session->sessionId()), sessionHandle);
-  EXPECT_EQ(forwarder->findSubscriber(channelId), channelHandle);
-  EXPECT_EQ(forwarder->findSubscriber(MoQSession::makeSessionId()), nullptr);
+  EXPECT_EQ(
+      forwarder->findSubscriber(session->sessionId(), sessionHandle->requestID),
+      sessionHandle);
+  EXPECT_EQ(forwarder->findSubscriber(channelId, RequestID(0)), channelHandle);
+  EXPECT_EQ(
+      forwarder->findSubscriber(MoQSession::makeSessionId(), RequestID(0)),
+      nullptr);
 }
 
 TEST_F(OpenMOQForwarderTest, PassiveSubscriberDoesNotTriggerForwardChanged) {
@@ -186,7 +190,8 @@ TEST_F(OpenMOQForwarderTest, PassiveSubscriberDoesNotTriggerForwardChanged) {
   EXPECT_EQ(cb->forwardChangedCalls, 0);
   EXPECT_EQ(forwarder->numForwardingSubscribers(), 0u);
 
-  forwarder->removeSubscriber(session->sessionId(), std::nullopt, "test");
+  forwarder->removeSubscriber(
+      session->sessionId(), RequestID(0), std::nullopt, "test");
   EXPECT_EQ(cb->forwardChangedCalls, 0);
 }
 
@@ -208,7 +213,8 @@ TEST_F(OpenMOQForwarderTest, OnEmptyFiresWhenOnlyPassiveRemain) {
       passiveConsumer,
       /*passive=*/true);
 
-  forwarder->removeSubscriber(realSession->sessionId(), std::nullopt, "test");
+  forwarder->removeSubscriber(
+      realSession->sessionId(), RequestID(0), std::nullopt, "test");
   EXPECT_EQ(cb->emptyCalls, 1);
   EXPECT_EQ(forwarder->subscriberCount(), 1u);
 }
@@ -241,11 +247,13 @@ TEST_F(
   EXPECT_EQ(cb->forwardChangedCalls, 1);
   EXPECT_EQ(forwarder->numForwardingSubscribers(), 2u);
 
-  forwarder->removeSubscriber(realSession1->sessionId(), std::nullopt, "test");
+  forwarder->removeSubscriber(
+      realSession1->sessionId(), RequestID(0), std::nullopt, "test");
   EXPECT_EQ(cb->forwardChangedCalls, 1);
   EXPECT_EQ(forwarder->numForwardingSubscribers(), 1u);
 
-  forwarder->removeSubscriber(realSession2->sessionId(), std::nullopt, "test");
+  forwarder->removeSubscriber(
+      realSession2->sessionId(), RequestID(0), std::nullopt, "test");
   EXPECT_EQ(cb->forwardChangedCalls, 1);
   EXPECT_EQ(cb->emptyCalls, 1);
 }
@@ -293,6 +301,7 @@ TEST_F(OpenMOQForwarderTest, RemoveChannelSubscriberWithPublishDone) {
 
   forwarder->removeSubscriber(
       handle->sessionId,
+      RequestID(0),
       PublishDone{
           RequestID(0), PublishDoneStatusCode::SUBSCRIPTION_ENDED, 0, ""},
       "test");
@@ -310,7 +319,7 @@ TEST_F(OpenMOQForwarderTest, RemoveChannelSubscriberById) {
   ASSERT_NE(handle, nullptr);
   EXPECT_EQ(forwarder->subscriberCount(), 1u);
 
-  forwarder->removeSubscriber(channelId, std::nullopt, "test");
+  forwarder->removeSubscriber(channelId, RequestID(0), std::nullopt, "test");
   EXPECT_TRUE(forwarder->empty());
 }
 
