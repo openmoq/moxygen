@@ -1050,6 +1050,10 @@ void MoQRelaySession::onPublishNamespaceImpl(
         *replyContext);
     return;
   }
+  if (isSessionLevel(pubNs.trackNamespace)) {
+    publishNamespaceError(sessionLevelError(pubNs.requestID), *replyContext);
+    return;
+  }
 
   if (!subscribeHandler_) {
     XLOG(DBG1) << __func__ << "No subscriber callback set";
@@ -1409,6 +1413,11 @@ void MoQRelaySession::onSubscribeNamespaceImpl(
         SubscribeNamespaceError{
             sa.requestID, goawayRequestErrorCode(), "Session going away"},
         std::move(subNsReply));
+    return;
+  }
+  if (isSessionLevel(sa.trackNamespacePrefix)) {
+    subscribeNamespaceError(
+        sessionLevelError(sa.requestID), std::move(subNsReply));
     return;
   }
   if (!publishHandler_) {
@@ -1806,6 +1815,11 @@ void MoQRelaySession::onSubscribeTracksImpl(
             SubscribeTracksErrorCode::GOING_AWAY,
             "Session going away"},
         std::move(subTracksReply));
+    return;
+  }
+  if (isSessionLevel(subTracks.trackNamespacePrefix)) {
+    subscribeTracksError(
+        sessionLevelError(subTracks.requestID), std::move(subTracksReply));
     return;
   }
   if (!publishHandler_) {
