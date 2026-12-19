@@ -522,7 +522,8 @@ class DatePublisherTest : public Test {
   std::shared_ptr<DatePublisher> publisher_;
 };
 
-TEST_F(DatePublisherTest, MinuteChangeAfterSecond58EndsTheGroup) {
+// A late tick publishes the second that it missed, which ends the group.
+TEST_F(DatePublisherTest, MinuteChangeAfterSecond58FinishesTheMinute) {
   setClock(kMinute, 56);
   makePublisher();
   auto calls = std::make_shared<Calls>();
@@ -537,7 +538,8 @@ TEST_F(DatePublisherTest, MinuteChangeAfterSecond58EndsTheGroup) {
       beginSubgroupCall(kMinute),
       secondObjectCall(kMinute, 58),
       secondObjectCall(kMinute, 59),
-      endOfGroupCall(kMinute, 60),
+      secondObjectCall(kMinute, 60),
+      endOfGroupCall(kMinute, 61),
       beginSubgroupCall(kMinute + 1),
       minuteObjectCall(kMinute + 1),
       secondObjectCall(kMinute + 1, 1),
