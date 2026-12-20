@@ -1,0 +1,141 @@
+name: tmp pico tails
+
+# Temporary, never merged. Builds the moqx binaries for the picoquic
+# tail-latency capacity runs (openmoq/moqx#1211):
+#   A: this branch (#728, #731 and #732 on moqx's moxygen pin)
+#   B: A without #731
+# moxygen is built like the snapshot that moqx consumes, and moqx at the head of
+# openmoq/moqx#1276 against it. A also carries the moqtest tools.
+# Publishes nothing.
+
+on:
+  push:
+    branches: [tmp/pico-tails-capacity]
+    paths: ['.github/workflows/tmp-pico-tails.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  moqx:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B]
+    name: moqx ${{ matrix.variant }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      MOQX_REF: a037bd5f6974dfc09c70b4e507dd456f71aced5b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the moxygen tree
+        run: |
+          if [ "${{ matrix.variant }}" = B ]; then
+            MERGE=$(git log --merges -1 --format=%H --grep='fix/delivery-timeout-after-fin')
+            test -n "$MERGE"
+            git checkout --detach "$MERGE^1"
+          fi
+          git log --oneline -1
+          grep -q nb_packets_sent moxygen/openmoq/transport/pico/PicoWebTransportBase.cpp
+          grep -q constant_publisher_priority moxygen/moqtest/MoQTestServerMain.cpp
+          if grep -q resetAfterFin moxygen/MoQSession.cpp; then has=A; else has=B; fi
+          test "$has" = "${{ matrix.variant }}"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: openmoq/moqx
+          ref: ${{ env.MOQX_REF }}
+          path: _moqx
+
+      - name: Install system dependencies
+        run: |
+          bash standalone/install-system-deps.sh
+          _moqx/scripts/install-system-deps.sh
+          sudo apt-get install -y --no-install-recommends patchelf
+
+      # Same paths and keys as the ubuntu-22.04 snapshot build on main, so its
+      # caches hit. Restore only.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            _build/_deps/*-src
+            _build/_deps/*-subbuild
+          key: publish-ninja-ubuntu-22.04-amd64-deps-${{ hashFiles('build/deps/github_hashes/**/*-rev.txt', 'standalone/patches/**') }}
+          restore-keys: |
+            publish-ninja-ubuntu-22.04-amd64-deps-
+
+      - uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: publish-ubuntu-22.04-amd64
+          max-size: 1G
+          save: false
+
+      - name: Build and install moxygen
+        run: |
+          cmake -B _build -S standalone -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_MOQTEST=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUNDLE_DEPS=ON \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/install"
+          cmake --build _build -j"$(nproc)"
+          cmake --install _build
+
+      - name: Build moqx
+        working-directory: _moqx
+        run: |
+          cmake --preset default \
+            -DMOQX_MOXYGEN_PREBUILT=OFF \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/install" \
+            -DMOQX_BUILD_TESTS=OFF
+          cmake --build build/default -j"$(nproc)" --target moqx
+
+      # RPATH, not RUNPATH, so the bundled copies also serve indirect dependencies.
+      - name: Bundle
+        run: |
+          mkdir -p out/bin out/lib
+          cp _moqx/build/default/moqx out/bin/
+          if [ "${{ matrix.variant }}" = A ]; then
+            cp install/bin/moqtest_server install/bin/moqperf_test_client out/bin/
+          fi
+          for b in out/bin/*; do ldd "$b"; done \
+            | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u \
+            | grep -vE '/(libc|libm|libpthread|libdl|librt|libresolv)\.so' \
+            | xargs -r cp -L -t out/lib
+          for b in out/bin/*; do patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$b"; done
+          if ldd out/bin/* | grep 'not found'; then exit 1; fi
+          ls -l out/bin out/lib
+
+      - name: Check
+        run: |
+          out/bin/moqx --version
+          if [ "${{ matrix.variant }}" = A ]; then
+            help=$(out/bin/moqtest_server --helpfull 2>&1 || true)
+            grep -q constant_publisher_priority <<< "$help"
+          fi
+          # The relay must load the --diag access log, which uses $tid.
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 1 -subj /CN=localhost 2> /dev/null
+          {
+            cat _moqx/scripts/perf/config.bench.yaml
+            echo
+            sed -e 's/\$/${DOLLAR}/g' -e "s|@ACCESS_LOG@|$RUNNER_TEMP/access.log|" _moqx/scripts/perf/access-log.diag.yaml
+          } > diag.yaml
+          DOLLAR='$' MOQX_RELAY_ID=check MOQX_RESOLVED_CONFIG="$PWD/diag.resolved.yaml" \
+            _moqx/scripts/moqx-run.sh --env /dev/null --subcmd validate-config \
+              --bin "$PWD/out/bin/moqx" --config diag.yaml --quic-stack picoquic \
+              --cert "$PWD/cert.pem" --key "$PWD/key.pem" --port 4433 --admin-port 19701
+          tar czf "moqx-pico-tails-${{ matrix.variant }}.tar.gz" -C out .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moqx-pico-tails-${{ matrix.variant }}
+          path: moqx-pico-tails-${{ matrix.variant }}.tar.gz
+          retention-days: 14
+          compression-level: 0
