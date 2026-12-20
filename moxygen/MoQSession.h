@@ -1704,36 +1704,22 @@ class MoQSession : public Subscriber,
   class ControlStreamLossTimeoutCallback;
 
   // A data stream read loop that is waiting for an unknown track alias.  The
-  // waiting coroutine frame owns it, so any unwind deregisters it.
+  // waiting coroutine frame owns it, and the auto-unlink hook leaves the list
+  // on any unwind.
   struct AliasWaiter {
-    AliasWaiter(MoQSession& session, TrackAlias alias)
-        : session_(session), alias_(alias) {}
-    ~AliasWaiter();
+    explicit AliasWaiter(TrackAlias trackAlias) : alias(trackAlias) {}
 
-    void deliver();
-
+    TrackAlias alias;
     TimedBaton baton;
     folly::IntrusiveListHook hook;
-
-   private:
-    MoQSession& session_;
-    TrackAlias alias_;
   };
   using AliasWaiterList = folly::IntrusiveList<AliasWaiter, &AliasWaiter::hook>;
-
-  // A bidi stream that arrived before SETUP completed.  The waiting coroutine
-  // frame owns it, so any unwind deregisters it.
-  struct SetupWaiter {
-    TimedBaton baton;
-    folly::IntrusiveListHook hook;
-  };
 
   // Private implementation methods
   void initializeVersionState();
   // Returns false if an extension rejected the SETUPs and closed the session.
   bool negotiateMessageParameters();
   void markSetupComplete();
-  void pruneBufferedSubgroups(TrackAlias alias);
   void scheduleDrainTimer(uint64_t timeoutMs, DrainTimeout drainTimeout);
   void cancelDrainTimer();
   void onDrainTimerExpired(DrainTimeout drainTimeout);
@@ -1751,11 +1737,11 @@ class MoQSession : public Subscriber,
   // Datagrams that arrived before their track alias was known. handleDatagram
   // keeps at most kMaxBufferedTracks + 1 tracks.
   std::vector<std::pair<TrackAlias, std::vector<Payload>>> bufferedDatagrams_;
-  folly::F14FastMap<
-      RequestID,
-      std::vector<std::shared_ptr<JoiningDependency>>,
-      RequestID::hash>
-      joiningDependencies_;
+  // Held joining FETCHes, in arrival order; each names its SUBSCRIBE in
+  // subscriptionID. Unbound entries are capped by maxDeferredJoiningFetches
+  // (counted by numJoiningDependencies_); bound ones remain only until that
+  // SUBSCRIBE is answered.
+  std::vector<std::shared_ptr<JoiningDependency>> joiningDependencies_;
   size_t numJoiningDependencies_{0};
 
   // QuicWebTransport allows one uni stream credit waiter at a time, so every
@@ -1768,9 +1754,9 @@ class MoQSession : public Subscriber,
       exec_.get(),
       [this] { return awaitUniStreamCredit(); },
       cancellationSource_.getToken()};
-  // F14Node: moving an intrusive list head would relink every waiter.
-  folly::F14NodeMap<TrackAlias, AliasWaiterList, TrackAlias::hash>
-      bufferedSubgroups_;
+  // Read loops waiting for a track alias the session does not know yet, in
+  // arrival order.
+  AliasWaiterList aliasWaiters_;
 
   uint64_t closedRequests_{0};
   uint64_t maxConcurrentRequests_{100};
@@ -1784,7 +1770,8 @@ class MoQSession : public Subscriber,
       std::make_shared<MessageParameterExtensions>()};
   std::vector<std::shared_ptr<MoQExtension>> extensions_;
   bool setupComplete_{false};
-  folly::IntrusiveList<SetupWaiter, &SetupWaiter::hook> setupWaiters_;
+  // Bidi streams that arrived before SETUP completed.
+  TimedBatonWaiterList setupWaiters_;
   bool inClientSetup_{false};
   std::optional<Goaway> goawayAfterSetup_;
   bool peerControlStreamReceived_{false};

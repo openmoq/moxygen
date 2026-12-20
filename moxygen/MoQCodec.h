@@ -8,6 +8,7 @@
 
 #include "moxygen/MoQFramer.h"
 
+#include <folly/CPortability.h>
 #include <quic/common/CircularDeque.h>
 
 namespace moxygen {
@@ -228,8 +229,10 @@ class MoQControlCodec : public MoQCodec {
 
   using FrameDirection = MoQFrameObserver::Direction;
 
+  // Always inlined so each caller's constant hook becomes a direct virtual
+  // call instead of an out-of-line member-pointer dispatch per message type.
   template <typename Msg>
-  void notifyReceived(
+  FOLLY_ALWAYS_INLINE void notifyReceived(
       void (MoQFrameObserver::*hook)(FrameDirection, uint64_t, const Msg&),
       const Msg& msg) {
     if (frameObserver_) {
@@ -257,6 +260,9 @@ class MoQControlCodec : public MoQCodec {
   folly::Expected<folly::Unit, ErrorCode> parseFrameLength(
       folly::io::Cursor& cursor,
       size_t& remainingLength);
+  // Parses the first frame, which must be a setup frame.
+  folly::Expected<folly::Unit, ErrorCode> parseSetupFrame(
+      folly::io::Cursor& cursor);
 };
 
 // Generic bidi stream codec parameterized by allowed frame types.
