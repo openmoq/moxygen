@@ -7171,16 +7171,21 @@ void MoQSession::onFetchImpl(
   }
   if (standalone) {
     if (fetch.filter.needsLargest()) {
-      // Both forms depend on Largest Object. Draft 22 allows a relative start,
-      // but each relay would resolve it against its own Largest.
-      fetchError(
-          {fetch.requestID,
-           FetchErrorCode::INVALID_RANGE,
-           "Fetch range is relative to Largest Object"},
-          *replyContext);
-      return;
-    }
-    if (standalone->end <= standalone->start) {
+      // Draft 22 resolves a relative start in handleFetch. Later drafts refuse
+      // it; Next Object and Next Group always start past Largest Object.
+      const char* refusal = nullptr;
+      if (getDraftMajorVersion(getNegotiatedVersion()) > 22) {
+        refusal = "Fetch range is relative to Largest Object";
+      } else if (fetch.filter.relativeStartGroupsBack().value_or(0) == 0) {
+        refusal = "Fetch starts after the Largest Object";
+      }
+      if (refusal) {
+        fetchError(
+            {fetch.requestID, FetchErrorCode::INVALID_RANGE, refusal},
+            *replyContext);
+        return;
+      }
+    } else if (standalone->end <= standalone->start) {
       // If the end object is zero this indicates a fetch for the entire
       // group, which is valid as long as the start and end group are the
       // same.
@@ -7261,6 +7266,40 @@ folly::coro::Task<void> MoQSession::handleFetch(
     }
     fetch.fullTrackName = std::move(dependencyResult->value());
     fetchPublisher->setFullTrackName(fetch.fullTrackName);
+  }
+  if (fetch.filter.needsLargest() && publishHandler_) {
+    // A relative start counts back from this publisher's Largest Object
+    // (draft 22 §3.1.4), so make it absolute before the publisher sees it.
+    auto request = SubscribeRequest::make(
+        fetch.fullTrackName, fetch.priority, fetch.groupOrder);
+    request.requestID = requestID;
+    auto status =
+        co_await co_awaitTry(publishHandler_->trackStatus(std::move(request)));
+    if (token.isCancellationRequested()) {
+      co_return;
+    }
+    std::optional<FetchError> statusErr;
+    if (status.hasException()) {
+      statusErr = FetchError{
+          requestID,
+          FetchErrorCode::INTERNAL_ERROR,
+          status.exception().what().toStdString()};
+    } else if (status->hasError()) {
+      statusErr = std::move(status->error());
+      statusErr->requestID = requestID;
+    } else if (!status->value().largest) {
+      statusErr = FetchError{
+          requestID, FetchErrorCode::INVALID_RANGE, "No Objects published"};
+    }
+    if (statusErr) {
+      fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
+      fetchError(*statusErr, *replyContext);
+      co_return;
+    }
+    fetch.filter = LocationFilter::absoluteStart(
+        fetch.filter.resolve(status->value().largest, /*isFetch=*/true).start);
+    auto [start, end] = fetch.filter.fetchRange(std::nullopt);
+    fetch.args = StandaloneFetch(start, end);
   }
   if (!fetchPublisher->getStreamPublisher() || !publishHandler_) {
     MOQ_SESSION_ERROR("Fetch Publisher killed");

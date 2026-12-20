@@ -992,21 +992,103 @@ CO_TEST_P_X(MoQSessionTest, FetchCallbackErrorTerminatesStream) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
-// A standalone FETCH needs an absolute range, so both forms relative to
-// Largest Object are refused.
-CO_TEST_P_X(Draft22Test, FetchRelativeToLargestIsRejected) {
+// Next Object and Next Group start past Largest Object, so they are refused
+// without asking the publisher.
+CO_TEST_P_X(Draft22Test, FetchStartingPastLargestIsRejected) {
   co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, trackStatus(_)).Times(0);
   EXPECT_CALL(*serverPublisher, fetch(_, _)).Times(0);
-  EXPECT_CALL(*serverPublisherStatsCallback_, onFetchError(_)).Times(2);
-  EXPECT_CALL(*clientSubscriberStatsCallback_, onFetchError(_)).Times(2);
+  EXPECT_CALL(
+      *serverPublisherStatsCallback_,
+      onFetchError(FetchErrorCode::INVALID_RANGE))
+      .Times(2);
+  EXPECT_CALL(
+      *clientSubscriberStatsCallback_,
+      onFetchError(FetchErrorCode::INVALID_RANGE))
+      .Times(2);
 
   for (const auto& filter :
-       {LocationFilter::nextObject(), LocationFilter::relativeStart(3)}) {
+       {LocationFilter::nextObject(), LocationFilter::relativeStart(0)}) {
     auto fetch = getFetch({0, 0}, {0, 0});
     fetch.filter = filter;
     auto res = co_await clientSession_->fetch(fetch, fetchCallback_);
     CO_ASSERT_TRUE(res.hasError());
     EXPECT_EQ(res.error().errorCode, FetchErrorCode::INVALID_RANGE);
+  }
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// A relative start counts back from the publisher's Largest Object, {5,3}
+// here, and stops at group 0.
+CO_TEST_P_X(Draft22Test, FetchRelativeStartResolvesAgainstLargest) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, trackStatus(_))
+      .Times(2)
+      .WillRepeatedly(
+          [](TrackStatus request)
+              -> folly::coro::Task<Publisher::TrackStatusResult> {
+            EXPECT_EQ(request.fullTrackName, kTestTrackName);
+            co_return makeTrackStatusOkResult(request, AbsoluteLocation{5, 3});
+          });
+
+  // {groups back, resolved start group}
+  const std::pair<uint64_t, uint64_t> cases[] = {{1, 5}, {10, 0}};
+  for (const auto& testCase : cases) {
+    const uint64_t groupsBack = testCase.first;
+    const uint64_t startGroup = testCase.second;
+    expectFetch([startGroup](Fetch fetch, auto) {
+      auto standalone = std::get_if<StandaloneFetch>(&fetch.args);
+      EXPECT_NE(standalone, nullptr);
+      if (standalone) {
+        EXPECT_EQ(standalone->start, (AbsoluteLocation{startGroup, 0}));
+      }
+      EXPECT_FALSE(fetch.filter.needsLargest());
+      return folly::coro::makeTask<Publisher::FetchResult>(
+          makeFetchOkResult(fetch, AbsoluteLocation{5, 4}));
+    });
+    expectFetchSuccess();
+    auto fetch = getFetch({0, 0}, {0, 0});
+    fetch.filter = LocationFilter::relativeStart(groupsBack);
+    auto res = co_await clientSession_->fetch(fetch, fetchCallback_);
+    EXPECT_TRUE(res.hasValue());
+  }
+  EXPECT_CALL(*fetchCallback_, reset(_)).Times(2);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// Without a Largest Object, a relative FETCH fails: INVALID_RANGE for a track
+// with no Objects, or the publisher's TRACK_STATUS error.
+CO_TEST_P_X(Draft22Test, FetchRelativeStartWithoutLargestFails) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, fetch(_, _)).Times(0);
+  EXPECT_CALL(*serverPublisher, trackStatus(_))
+      .WillOnce(
+          [](TrackStatus request)
+              -> folly::coro::Task<Publisher::TrackStatusResult> {
+            co_return makeTrackStatusOkResult(request, std::nullopt);
+          })
+      .WillOnce(
+          [](TrackStatus request)
+              -> folly::coro::Task<Publisher::TrackStatusResult> {
+            co_return folly::makeUnexpected(
+                TrackStatusError{
+                    request.requestID,
+                    TrackStatusErrorCode::DOES_NOT_EXIST,
+                    "no such track"});
+          });
+  for (auto code :
+       {FetchErrorCode::INVALID_RANGE, FetchErrorCode::DOES_NOT_EXIST}) {
+    EXPECT_CALL(*serverPublisherStatsCallback_, onFetchError(code));
+    EXPECT_CALL(*clientSubscriberStatsCallback_, onFetchError(code));
+  }
+
+  for (auto code :
+       {FetchErrorCode::INVALID_RANGE, FetchErrorCode::DOES_NOT_EXIST}) {
+    auto fetch = getFetch({0, 0}, {0, 0});
+    fetch.filter = LocationFilter::relativeStart(1);
+    auto res = co_await clientSession_->fetch(fetch, fetchCallback_);
+    CO_ASSERT_TRUE(res.hasError());
+    EXPECT_EQ(res.error().errorCode, code);
   }
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
