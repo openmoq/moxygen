@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <folly/Executor.h>
 #include <folly/Function.h>
 #include "moxygen/MoQConsumers.h"
 #include "moxygen/Publisher.h"
@@ -30,15 +31,18 @@ using FillFetchFn = folly::Function<folly::coro::Task<Publisher::FetchResult>(
     Fetch,
     std::shared_ptr<FetchConsumer>)>;
 
-// Serves a fill from `fetchFn`. The fill stream opens before this returns, so
-// that a PUBLISH_DONE sent right after counts it.
+// Serves a fill from `fetchFn` on `exec`, the executor that writes to
+// `consumer`. The fill stream opens before this returns, so that a
+// PUBLISH_DONE sent right after counts it.
 void serveFillFromFetch(
+    folly::Executor* exec,
     FillFetchFn fetchFn,
     std::shared_ptr<TrackConsumer> consumer,
     Fetch fetch);
 
 // Serves a fill from `publisher`'s own fetch().
 void serveFillFromFetch(
+    folly::Executor* exec,
     std::shared_ptr<Publisher> publisher,
     std::shared_ptr<TrackConsumer> consumer,
     Fetch fetch);
