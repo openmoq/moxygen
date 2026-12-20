@@ -75,6 +75,14 @@ class MoQTestPublisher : public Publisher,
     timestampMode_ = include ? TimestampMode::Explicit : TimestampMode::None;
   }
 
+  // Alternating: publisherPriorityForGroup(). Constant: every group at
+  // kMoQTestPublisherPriority.
+  enum class PriorityMode { Alternating, Constant };
+
+  void setPriorityMode(PriorityMode mode) {
+    priorityMode_ = mode;
+  }
+
   const SendStats& datagramStats() const {
     return datagramStats_;
   }
@@ -298,6 +306,8 @@ class MoQTestPublisher : public Publisher,
   // True when the test integer extension would reuse OBJECT_TIMESTAMP's type.
   bool collidesWithTimestamp(const MoQTestParameters& params) const;
 
+  uint8_t priorityForGroup(uint64_t groupNum) const;
+
   // The forwarder every subscriber to `ftn` attaches to.  Deliberately leaves
   // the track alias unset: addSubscriber then gives each subscriber its own
   // request ID as the alias, which is what keeps aliases unique per session.
@@ -336,6 +346,7 @@ class MoQTestPublisher : public Publisher,
   // a wheel: wheels arm through libevent, whose timeouts are jiffy granular.
   folly::HeapTimekeeper timekeeper_;
   TimestampMode timestampMode_{TimestampMode::None};
+  PriorityMode priorityMode_{PriorityMode::Alternating};
   SendStats datagramStats_;
   SendStats subgroupStats_;
 };
