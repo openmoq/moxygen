@@ -169,6 +169,14 @@ TEST(LocationFilter, Resolve) {
           kLocationMax,
           {17, 0},
           {19, 77}},
+      ResolveCase{
+          "relativeCurrentGroupAtMaxGroup",
+          LocationFilter::relativeStart(1),
+          AbsoluteLocation{kEightByteLimit, 3},
+          {kEightByteLimit, 0},
+          kLocationMax,
+          {kEightByteLimit, 0},
+          {kEightByteLimit, 3}},
       // A relative start below group 0 clamps at 0.
       ResolveCase{
           "relativeClampsAtZero",

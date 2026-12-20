@@ -244,9 +244,15 @@ SubscribeRange LocationFilter::resolve(
 
   SubscribeRange result;
   if (type_ == 1) {
-    const uint64_t nextGroup = largest ? saturatingAdd(largest->group, 1) : 0;
+    // Largest.group + 1 - StartGroup, clamped at 0; only StartGroup 0 saturates.
     const uint64_t groupsBack = start_.group;
-    result.start = {groupsBack > nextGroup ? 0 : nextGroup - groupsBack, 0};
+    uint64_t group = 0;
+    if (largest && groupsBack == 0) {
+      group = saturatingAdd(largest->group, 1);
+    } else if (largest && groupsBack - 1 <= largest->group) {
+      group = largest->group - (groupsBack - 1);
+    }
+    result.start = {group, 0};
   } else if (isNextObjectForm()) {
     result.start = nextObject;
   } else {
