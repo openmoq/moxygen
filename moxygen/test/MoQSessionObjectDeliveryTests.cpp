@@ -4,6 +4,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include "moxygen/MoQTrackProperties.h"
 #include "moxygen/mlog/MLogger.h"
 #include "moxygen/test/MoQSessionTestCommon.h"
 
@@ -1459,6 +1460,109 @@ CO_TEST_P_X(MoQSessionTest, DeliveryCallbackMultipleStreams) {
   co_await publishDone_;
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
+namespace {
+// Server side of a PUBLISH whose consumer accepts every subgroup.
+Subscriber::PublishResult acceptAllSubgroups(const PublishRequest& pub) {
+  auto consumer = std::make_shared<testing::NiceMock<MockTrackConsumer>>();
+  ON_CALL(*consumer, setTrackAlias(_))
+      .WillByDefault(testing::Return(folly::unit));
+  auto subgroup = std::make_shared<testing::NiceMock<MockSubgroupConsumer>>();
+  ON_CALL(*subgroup, object(_, _, _, _))
+      .WillByDefault(testing::Return(folly::unit));
+  ON_CALL(*subgroup, endOfSubgroup())
+      .WillByDefault(testing::Return(folly::unit));
+  ON_CALL(*consumer, beginSubgroup(_, _, _, _))
+      .WillByDefault(testing::Return(subgroup));
+  ON_CALL(*consumer, publishDone(_))
+      .WillByDefault(testing::Return(folly::unit));
+  PublishOk ok{
+      pub.requestID, true, 128, std::nullopt, LocationFilter::nextObject()};
+  return Subscriber::PublishConsumerAndReplyTask{
+      std::static_pointer_cast<TrackConsumer>(consumer),
+      folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
+          std::move(ok))};
+}
+
+PublishRequest publishWithDeliveryTimeout() {
+  PublishRequest pub{
+      RequestID(0),
+      FullTrackName{TrackNamespace{{"test"}}, "test-track"},
+      TrackAlias(100),
+      GroupOrder::OldestFirst,
+      AbsoluteLocation{0, 100},
+      true,
+  };
+  setPublisherDeliveryTimeout(pub, std::chrono::milliseconds(50));
+  return pub;
+}
+} // namespace
+
+// A delivery timeout resets a subgroup whose FIN is written but still queued.
+CO_TEST_P_X(MoQSessionTest, DeliveryTimeoutResetsSubgroupAfterFin) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce(
+          [](const PublishRequest& p, auto) { return acceptAllSubgroups(p); });
+  folly::coro::Baton timedOut;
+  EXPECT_CALL(
+      *clientPublisherStatsCallback_,
+      onSubgroupReset(ResetStreamErrorCode::DELIVERY_TIMEOUT))
+      .WillOnce([&](auto) { timedOut.post(); });
+
+  auto result = clientSession_->publish(
+      publishWithDeliveryTimeout(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto consumer = result.value().consumer;
+  EXPECT_TRUE((co_await std::move(result.value().reply)).hasValue());
+
+  auto sgp = consumer->beginSubgroup(0, 0, 0).value();
+  auto stream = clientWt_->writeHandles.rbegin()->second;
+  stream->setImmediateDelivery(false);
+  EXPECT_TRUE(sgp->object(
+                     0,
+                     moxygen::test::makeBuf(10),
+                     noExtensions(),
+                     /*finSubgroup=*/true)
+                  .hasValue());
+  co_await timedOut;
+
+  EXPECT_EQ(
+      stream->getWriteErr(),
+      toWireResetStreamErrorCode(
+          ResetStreamErrorCode::DELIVERY_TIMEOUT, getServerSelectedVersion()));
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// A subgroup delivered before its delivery timeout is not reset.
+CO_TEST_P_X(MoQSessionTest, DeliveryTimeoutSparesSubgroupDeliveredAfterFin) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce(
+          [](const PublishRequest& p, auto) { return acceptAllSubgroups(p); });
+  EXPECT_CALL(*clientPublisherStatsCallback_, onSubgroupReset(_)).Times(0);
+
+  auto result = clientSession_->publish(
+      publishWithDeliveryTimeout(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto consumer = result.value().consumer;
+  EXPECT_TRUE((co_await std::move(result.value().reply)).hasValue());
+
+  auto sgp = consumer->beginSubgroup(0, 0, 0).value();
+  auto stream = clientWt_->writeHandles.rbegin()->second;
+  stream->setImmediateDelivery(false);
+  EXPECT_TRUE(sgp->object(
+                     0,
+                     moxygen::test::makeBuf(10),
+                     noExtensions(),
+                     /*finSubgroup=*/true)
+                  .hasValue());
+  stream->deliverInflightData();
+  co_await folly::coro::sleep(std::chrono::milliseconds(200));
+
+  EXPECT_FALSE(stream->getWriteErr().has_value());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
 using PublisherPriorityTest = MoQSessionTest;
 
 INSTANTIATE_TEST_SUITE_P(
