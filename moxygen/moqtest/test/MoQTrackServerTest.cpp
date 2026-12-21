@@ -565,6 +565,63 @@ TEST_F(MoQTrackServerTest, ValidateSubscribeWithForwardPreferenceThree) {
   folly::coro::blockingWait(std::move(task));
 }
 
+TEST_F(MoQTrackServerTest, ConstantPriorityModeSubgroups) {
+  MoQTrackServerTest::CreateDefaultMoQTestParameters();
+  publisher_->setPriorityMode(
+      moxygen::MoQTestPublisher::PriorityMode::Constant);
+
+  auto mockConsumer = std::make_shared<moxygen::MockTrackConsumer>();
+  for (int groupId = 0; groupId <= 10; groupId++) {
+    auto mockSubgroupConsumer =
+        std::make_shared<moxygen::MockSubgroupConsumer>();
+    EXPECT_CALL(
+        *mockConsumer,
+        beginSubgroup(
+            groupId, 0, moxygen::kMoQTestPublisherPriority, testing::_))
+        .WillRepeatedly(testing::Return(mockSubgroupConsumer));
+    EXPECT_CALL(
+        *mockSubgroupConsumer,
+        object(testing::_, testing::_, testing::_, testing::_))
+        .WillRepeatedly(
+            testing::Return(
+                folly::Expected<folly::Unit, moxygen::MoQPublishError>(
+                    folly::unit)));
+    EXPECT_CALL(*mockSubgroupConsumer, endOfSubgroup())
+        .WillOnce(
+            testing::Return(
+                folly::Expected<folly::Unit, moxygen::MoQPublishError>(
+                    folly::unit)));
+  }
+
+  folly::coro::blockingWait(
+      publisher_->sendOneSubgroupPerGroup(params_, mockConsumer, {}));
+}
+
+TEST_F(MoQTrackServerTest, ConstantPriorityModeDatagrams) {
+  MoQTrackServerTest::CreateDefaultMoQTestParameters();
+  params_.forwardingPreference = moxygen::ForwardingPreference::DATAGRAM;
+  params_.lastObjectInTrack = 1;
+  params_.objectsPerGroup = 1;
+  params_.lastGroupInTrack = 1;
+  params_.testIntegerExtension = -1;
+  params_.testVariableExtension = -1;
+  publisher_->setPriorityMode(
+      moxygen::MoQTestPublisher::PriorityMode::Constant);
+
+  auto mockConsumer = std::make_shared<moxygen::MockTrackConsumer>();
+  EXPECT_CALL(*mockConsumer, datagram(testing::_, testing::_, testing::_))
+      .Times(4)
+      .WillRepeatedly([](const auto& header, const auto&, bool) {
+        EXPECT_EQ(
+            header.priority.value_or(0), moxygen::kMoQTestPublisherPriority);
+        return folly::Expected<folly::Unit, moxygen::MoQPublishError>(
+            folly::unit);
+      });
+
+  folly::coro::blockingWait(publisher_->sendDatagram(
+      moxygen::RequestID(0), params_, mockConsumer, {}));
+}
+
 // Fetch Testing
 TEST_F(
     MoQTrackServerTest,
