@@ -10,6 +10,7 @@
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
 #include <picoquic.h>
+#include <picoquic_internal.h>
 #include <picoquic_utils.h>
 
 using namespace testing;
@@ -318,6 +319,26 @@ TEST_F(PicoWebTransportBaseTest, ResetQueuedMidBurstIsDeliveredImmediately) {
   wt_->pull(busyId);
 
   EXPECT_THAT(wt_->resets, ElementsAre(Pair(doomedId, 42u)));
+}
+
+TEST_F(PicoWebTransportBaseTest, TransportInfoReportsDefaultPath) {
+  auto* path = cnx_->path[0];
+  path->bytes_in_transit = 1200;
+  path->rtt_min = 15000;
+  path->nb_losses_found = 3;
+  path->nb_timer_losses = 1;
+  cnx_->nb_packets_sent = 40;
+
+  auto info = wt_->getTransportInfo();
+
+  EXPECT_GT(info.congestionWindow, 0);
+  EXPECT_EQ(info.congestionWindow, picoquic_get_cwin(cnx_));
+  EXPECT_EQ(info.bytesInFlight, 1200);
+  ASSERT_TRUE(info.maybeMinRtt);
+  EXPECT_EQ(info.maybeMinRtt->count(), 15000);
+  EXPECT_EQ(info.totalPacketsSent, 40);
+  EXPECT_EQ(info.totalPacketsMarkedLost, 3);
+  EXPECT_EQ(info.totalPacketsMarkedLostByTimeout, 1);
 }
 
 } // namespace moxygen::test

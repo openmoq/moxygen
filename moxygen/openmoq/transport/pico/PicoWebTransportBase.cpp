@@ -8,6 +8,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/logging/xlog.h>
 #include <picoquic.h>
+#include <picoquic_internal.h>
 
 namespace moxygen {
 
@@ -262,6 +263,18 @@ quic::TransportInfo PicoWebTransportBase::getTransportInfo() const {
   info.srtt = std::chrono::microseconds(picoquic_get_rtt(cnx_));
   info.bytesSent = picoquic_get_data_sent(cnx_);
   info.bytesRecvd = picoquic_get_data_received(cnx_);
+  // Read from the path: picoquic_get_default_path_quality would reset the
+  // thresholds for picoquic_callback_path_quality_changed.
+  const picoquic_path_t* path = cnx_->path[0];
+  info.congestionWindow = path->cwin;
+  info.bytesInFlight = path->bytes_in_transit;
+  if (path->rtt_min > 0) {
+    info.maybeMinRtt = std::chrono::microseconds(path->rtt_min);
+  }
+  info.totalPacketsSent = static_cast<uint32_t>(cnx_->nb_packets_sent);
+  info.totalPacketsMarkedLost = static_cast<uint32_t>(path->nb_losses_found);
+  info.totalPacketsMarkedLostByTimeout =
+      static_cast<uint32_t>(path->nb_timer_losses);
   return info;
 }
 
