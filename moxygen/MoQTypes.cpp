@@ -4,6 +4,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <moxygen/MoQCheck.h>
 #include <moxygen/MoQTypes.h>
 #include <moxygen/MoQVersions.h>
 
@@ -793,23 +794,6 @@ bool Parameters::isParamAllowed(TrackRequestParamKey key) const {
   return frameTypes->empty() || containsFrameType(*frameTypes, frameType_);
 }
 
-folly::Expected<folly::Unit, ErrorCode> Parameters::insertParam(
-    size_t position,
-    Parameter&& param) {
-  auto key = static_cast<TrackRequestParamKey>(param.key);
-  if (!isParamAllowed(key)) {
-    return folly::makeUnexpected(ErrorCode::INVALID_REQUEST_ID);
-  }
-  XCHECK_LE(position, params_.size());
-  params_.insert(params_.begin() + position, std::move(param));
-  return folly::unit;
-}
-
-void Parameters::eraseParam(size_t position) {
-  XCHECK_LT(position, params_.size());
-  params_.erase(params_.begin() + position);
-}
-
 Extensions noExtensions() {
   return Extensions();
 }
@@ -884,9 +868,20 @@ JoiningFetch::JoiningFetch(
     : joiningRequestID(jsid),
       joiningStart(joiningStartIn),
       fetchType(fetchTypeIn) {
-  XCHECK(
+  MOQ_CHECK(
       fetchType == FetchType::RELATIVE_JOINING ||
       fetchType == FetchType::ABSOLUTE_JOINING);
+}
+
+static void insertFetchParams(
+    TrackRequestParameters& params,
+    const std::vector<Parameter>& pa) {
+  for (const auto& param : pa) {
+    auto result = params.insertParam(param);
+    if (result.hasError()) {
+      XLOG(ERR) << "Fetch: param not allowed, key=" << param.key;
+    }
+  }
 }
 
 Fetch::Fetch(
@@ -902,12 +897,7 @@ Fetch::Fetch(
       priority(p),
       groupOrder(g),
       args(StandaloneFetch(st, e)) {
-  for (const auto& param : pa) {
-    auto result = params.insertParam(param);
-    if (result.hasError()) {
-      XLOG(ERR) << "Fetch: param not allowed, key=" << param.key;
-    }
-  }
+  insertFetchParams(params, pa);
 }
 
 Fetch::Fetch(
@@ -922,15 +912,7 @@ Fetch::Fetch(
       priority(p),
       groupOrder(g),
       args(JoiningFetch(jsid, joiningStart, fetchType)) {
-  XCHECK(
-      fetchType == FetchType::RELATIVE_JOINING ||
-      fetchType == FetchType::ABSOLUTE_JOINING);
-  for (const auto& param : pa) {
-    auto result = params.insertParam(param);
-    if (result.hasError()) {
-      XLOG(ERR) << "Fetch: param not allowed, key=" << param.key;
-    }
-  }
+  insertFetchParams(params, pa);
 }
 
 } // namespace moxygen

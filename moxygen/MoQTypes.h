@@ -11,6 +11,7 @@
 #include <folly/io/IOBuf.h>
 #include <folly/logging/xlog.h>
 #include <proxygen/lib/http/webtransport/WebTransport.h>
+#include <moxygen/MoQCheck.h>
 #include <algorithm>
 #include <limits>
 #include <optional>
@@ -867,11 +868,9 @@ class Parameters {
     return folly::unit;
   }
 
-  folly::Expected<folly::Unit, ErrorCode> insertParam(
-      size_t position,
-      Parameter&& param);
-
-  void eraseParam(size_t position);
+  void clear() noexcept {
+    params_.clear();
+  }
 
   void modifyString(size_t position, const std::string& newValue) {
     params_.at(position).asString = newValue;
@@ -1320,7 +1319,7 @@ struct TrackNamespace {
     return true;
   }
   void trimEnd() {
-    XCHECK_GT(size(), 0u);
+    MOQ_CHECK(!trackNamespace.empty());
     trackNamespace.pop_back();
   }
 };

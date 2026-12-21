@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <folly/CPortability.h>
 #include <folly/container/F14Map.h>
 #include <folly/io/Cursor.h>
 #include <folly/io/IOBufQueue.h>
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <variant>
 
@@ -177,11 +179,15 @@ class MoQFrameParser {
   };
   folly::Expected<Setup, ErrorCode> parseClientSetup(
       folly::io::Cursor& cursor,
-      size_t length) noexcept;
+      size_t length) noexcept {
+    return parseSetup(cursor, length, /*isClientSetup=*/true);
+  }
 
   folly::Expected<Setup, ErrorCode> parseServerSetup(
       folly::io::Cursor& cursor,
-      size_t length) noexcept;
+      size_t length) noexcept {
+    return parseSetup(cursor, length, /*isClientSetup=*/false);
+  }
 
   // datagram only
   folly::Expected<DatagramObjectHeader, ErrorCode> parseDatagramObjectHeader(
@@ -422,6 +428,28 @@ class MoQFrameParser {
     return tokenCache_ ? *tokenCache_ : fallbackTokenCache_;
   }
 
+  // Decodes a varint from at most `length` bytes and deducts its size from
+  // `length`; empty on underflow.
+  std::optional<uint64_t> readVarint(folly::io::Cursor& cursor, size_t& length)
+      const noexcept;
+
+  // The parseTrackNamespacePrefixParam / findTrackNamespacePrefixParam bodies,
+  // using this parser's negotiated version.
+  folly::Expected<TrackNamespace, ErrorCode> decodeTrackNamespacePrefix(
+      const std::string& value) const noexcept;
+
+  folly::Expected<std::optional<TrackNamespace>, ErrorCode>
+  findTrackNamespacePrefix(const TrackRequestParameters& params) const noexcept;
+
+  // Track Properties: bare key/value pairs filling the rest of the message.
+  // Consumes all of `length` and returns the DEFAULT_PUBLISHER_GROUP_ORDER
+  // property, if present.
+  folly::Expected<std::optional<GroupOrder>, ErrorCode>
+  parseTrackPropertiesAndExtractGroupOrder(
+      folly::io::Cursor& cursor,
+      size_t& length,
+      Extensions& trackProperties) const noexcept;
+
   // FETCH object parser with Serialization Flags
   folly::Expected<FetchObjectParseResult, ErrorCode> parseFetchObjectHeaderImpl(
       folly::io::Cursor& cursor,
@@ -444,6 +472,13 @@ class MoQFrameParser {
       folly::io::Cursor& cursor,
       size_t& length,
       size_t numParams,
+      TrackRequestParameters& params,
+      std::vector<Parameter>& requestSpecificParams) const noexcept;
+
+  // Reads the Number of Parameters first.
+  folly::Expected<folly::Unit, ErrorCode> parseTrackRequestParams(
+      folly::io::Cursor& cursor,
+      size_t& length,
       TrackRequestParameters& params,
       std::vector<Parameter>& requestSpecificParams) const noexcept;
 
@@ -548,31 +583,44 @@ class MoQFrameParser {
       folly::io::Cursor& cursor,
       size_t& length) const noexcept;
 
+  // The value parsers below fill a default-constructed out-param (a Parameter
+  // with its key already set, or an AuthToken) and return whether to keep it.
+  // false means the value was consumed but is not exported: an auth token
+  // DELETE_ALIAS.
+
   // CLIENT_SETUP is the only context that rejects DELETE_ALIAS/USE_ALIAS and
   // downgrades an over-limit REGISTER to USE_VALUE, hence the bool.
-  folly::Expected<std::optional<AuthToken>, ErrorCode> parseAuthToken(
+  folly::Expected<bool, ErrorCode> parseAuthToken(
       folly::io::Cursor& cursor,
       size_t length,
-      bool isClientSetup) const noexcept;
+      bool isClientSetup,
+      AuthToken& token) const noexcept;
 
-  folly::Expected<std::optional<Parameter>, ErrorCode> parseVariableParam(
+  // A length-prefixed AUTHORIZATION_TOKEN value, deducted from `length`.
+  folly::Expected<bool, ErrorCode> parseAuthTokenValue(
+      folly::io::Cursor& cursor,
+      size_t& length,
+      bool isClientSetup,
+      AuthToken& token) const noexcept;
+
+  folly::Expected<bool, ErrorCode> parseVariableParam(
       folly::io::Cursor& cursor,
       size_t& length,
       uint64_t version,
-      uint64_t key) const noexcept;
+      Parameter& param) const noexcept;
 
-  folly::Expected<std::optional<Parameter>, ErrorCode> parseIntParam(
+  folly::Expected<bool, ErrorCode> parseIntParam(
       folly::io::Cursor& cursor,
       size_t& length,
       uint64_t version,
-      uint64_t key) const noexcept;
+      Parameter& param) const noexcept;
 
-  folly::Expected<std::optional<Parameter>, ErrorCode> parseV18ParamValue(
+  folly::Expected<bool, ErrorCode> parseV18ParamValue(
       folly::io::Cursor& cursor,
       size_t& length,
       uint64_t version,
-      uint64_t key,
-      ParameterValueEncoding encoding) const noexcept;
+      ParameterValueEncoding encoding,
+      Parameter& param) const noexcept;
 
   folly::Expected<uint64_t, ErrorCode> parseParamKey(
       folly::io::Cursor& cursor,
@@ -590,6 +638,11 @@ class MoQFrameParser {
       std::optional<size_t> numParams,
       bool isClientSetup,
       SetupParameters& params) const noexcept;
+
+  folly::Expected<Setup, ErrorCode> parseSetup(
+      folly::io::Cursor& cursor,
+      size_t length,
+      bool isClientSetup) noexcept;
 
   uint64_t version_;
   bool useMoQVarint_;
@@ -950,6 +1003,19 @@ class MoQFrameWriter {
       bool withLengthPrefix = true) const noexcept;
 
  private:
+  // Control frames whose body is a single varint.
+  WriteResult writeSingleVarintFrame(
+      folly::IOBufQueue& writeBuf,
+      FrameType frameType,
+      uint64_t value) const noexcept;
+
+  // An auth token value: the alias type, its varint fields, then any token
+  // bytes.
+  std::string encodeAuthToken(
+      AliasType aliasType,
+      std::initializer_list<uint64_t> fields,
+      folly::StringPiece tokenValue = {}) const;
+
   // Promoted from free helpers so they pick up useMoQVarint_/version_.
   void writeFixedString(
       folly::IOBufQueue& writeBuf,
@@ -980,14 +1046,17 @@ class MoQFrameWriter {
       size_t& size,
       bool error) const noexcept;
 
+  void writeExtensionPair(
+      folly::IOBufQueue& writeBuf,
+      const Extension& ext,
+      uint64_t& previousType,
+      size_t& size,
+      bool& error) const noexcept;
+
   void writeKeyValuePairs(
       folly::IOBufQueue& writeBuf,
       const std::vector<Extension>& extensions,
       size_t& size,
-      bool& error) const noexcept;
-
-  size_t calculateExtensionVectorSize(
-      const std::vector<Extension>& extensions,
       bool& error) const noexcept;
 
   void writeTrackRequestParams(
@@ -1008,6 +1077,14 @@ class MoQFrameWriter {
       const Parameter& param,
       ParameterValueEncoding encoding,
       bool isExtension,
+      size_t& size,
+      bool& error) const noexcept;
+
+  // FILL_PARAMETERS, LARGEST_OBJECT or SUBSCRIPTION_FILTER behind a varint
+  // length. Any other key sets error.
+  void writeStructuredParamValue(
+      folly::IOBufQueue& writeBuf,
+      const Parameter& param,
       size_t& size,
       bool& error) const noexcept;
 
@@ -1048,8 +1125,10 @@ class MoQFrameWriter {
 
   void resetWriterFetchContext() const noexcept;
 
+  // Always inlined so each caller's constant hook becomes a direct virtual
+  // call instead of an out-of-line member-pointer dispatch per message type.
   template <typename Msg>
-  void notifySent(
+  FOLLY_ALWAYS_INLINE void notifySent(
       void (MoQFrameObserver::*hook)(FrameDirection, uint64_t, const Msg&),
       const Msg& msg) const noexcept {
     if (frameObserver_) {

@@ -13,6 +13,14 @@ moxygen_add_library(moxygen_moq_versions
     Folly::folly_string
 )
 
+moxygen_add_library(moxygen_moq_check
+  SRCS
+    MoQCheck.cpp
+  EXPORTED_DEPS
+    Folly::folly_cpp_attributes
+    Folly::folly_logging_logging
+)
+
 moxygen_add_library(moxygen_moq_types
   SRCS
     MoQTypes.cpp
@@ -22,6 +30,7 @@ moxygen_add_library(moxygen_moq_types
     Folly::folly_range
     Folly::folly_string
   EXPORTED_DEPS
+    moxygen_moq_check
     proxygen::proxygen_http_webtransport
     Folly::folly_expected
     Folly::folly_hash_hash
@@ -55,6 +64,7 @@ moxygen_add_library(moxygen_moq_framer
   SRCS
     MoQFramer.cpp
   DEPS
+    moxygen_moq_check
     Folly::folly_lang_bits
   EXPORTED_DEPS
     moxygen_moq_token_cache
@@ -64,6 +74,7 @@ moxygen_add_library(moxygen_moq_framer
     mvfst::mvfst_codec_types
     mvfst::mvfst_exception
     mvfst::mvfst_folly_utils
+    Folly::folly_c_portability
     Folly::folly_container_f14_hash
     Folly::folly_io_iobuf
     Folly::folly_logging_logging
@@ -73,10 +84,12 @@ moxygen_add_library(moxygen_moq_codec
   SRCS
     MoQCodec.cpp
   DEPS
+    moxygen_moq_check
     Folly::folly_logging_logging
   EXPORTED_DEPS
     moxygen_moq_framer
     mvfst::mvfst_common_circular_deque
+    Folly::folly_c_portability
 )
 
 moxygen_add_library(moxygen_moq_location
@@ -94,12 +107,12 @@ moxygen_add_library(moxygen_moq
     UniStreamQueue.cpp
   DEPS
     moxygen_events_moq_delivery_timeout_manager
+    moxygen_moq_check
     moxygen_moq_location
     Folly::folly_chrono
     Folly::folly_concurrency_process_local_unique_id
     Folly::folly_coro_baton
     Folly::folly_coro_collect
-    Folly::folly_coro_shared_promise
     Folly::folly_random
     Folly::folly_utility
   EXPORTED_DEPS
@@ -136,6 +149,7 @@ moxygen_add_library(moxygen_moq_relay_session
   SRCS
     MoQRelaySession.cpp
   DEPS
+    moxygen_moq_check
     Folly::folly_coro_collect
     Folly::folly_coro_future_util
     Folly::folly_cpp_attributes
@@ -353,6 +367,7 @@ moxygen_add_library(moxygen_moq_token_cache
   SRCS
     MoQTokenCache.cpp
   DEPS
+    moxygen_moq_check
     Folly::folly_logging_logging
   EXPORTED_DEPS
     Folly::folly_expected

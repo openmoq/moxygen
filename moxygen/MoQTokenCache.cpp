@@ -4,6 +4,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <moxygen/MoQCheck.h>
 #include <moxygen/MoQTokenCache.h>
 
 #include <folly/logging/xlog.h>
@@ -96,7 +97,7 @@ MoQTokenCache::Tokens::iterator MoQTokenCache::findAlias(Alias alias) {
 MoQTokenCache::Alias MoQTokenCache::eraseToken(Tokens::iterator it) {
   auto alias = it->alias;
   auto size = cachedSize(it->tokenValue);
-  XCHECK_GE(totalSize_, size);
+  MOQ_CHECK(totalSize_ >= size);
   XLOG(DBG4) << "Removing alias: " << alias;
   totalSize_ -= size;
   tokens_.erase(it);
@@ -104,12 +105,12 @@ MoQTokenCache::Alias MoQTokenCache::eraseToken(Tokens::iterator it) {
 }
 
 MoQTokenCache::Alias MoQTokenCache::evictLRU() {
-  XCHECK(!tokens_.empty());
+  MOQ_CHECK(!tokens_.empty());
   return eraseToken(tokens_.begin());
 }
 
 MoQTokenCache::Alias MoQTokenCache::evictMRU() {
-  XCHECK(!tokens_.empty());
+  MOQ_CHECK(!tokens_.empty());
   return eraseToken(std::prev(tokens_.end()));
 }
 

@@ -61,6 +61,11 @@ DEFINE_bool(
     "With --include_timestamp_extension, map each object to its paced send "
     "time and send only corrections.");
 DEFINE_bool(
+    constant_publisher_priority,
+    false,
+    "Publish every group at the track's publisher priority instead of "
+    "alternating it by group parity.");
+DEFINE_bool(
     quic,
     true,
     "Listen on QUIC/WebTransport (UDP). May be combined with --qmux for "
@@ -86,6 +91,13 @@ int main(int argc, char** argv) {
             ? moxygen::MoQTestPublisher::TimestampMode::Mapping
             : moxygen::MoQTestPublisher::TimestampMode::Explicit);
   }
+  if (FLAGS_constant_publisher_priority) {
+    publisher->setPriorityMode(
+        moxygen::MoQTestPublisher::PriorityMode::Constant);
+  }
+  XLOG(INFO) << "Publisher priority: "
+             << (FLAGS_constant_publisher_priority ? "constant"
+                                                   : "alternating");
 
   auto server = std::make_shared<moxygen::MoQTestServer>(
       publisher, FLAGS_cert, FLAGS_key, FLAGS_versions);

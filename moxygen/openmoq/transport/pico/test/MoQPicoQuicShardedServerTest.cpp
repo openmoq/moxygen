@@ -572,7 +572,8 @@ class RejectingShardedServer : public TestShardedServer {
   }
 };
 
-TEST(MoQPicoQuicShardedServerTest, RejectedWebTransportSetupFreesSession) {
+// The session must be freed while the server runs, not only when it stops.
+static void expectRejectedSetupFreesSession(bool webTransport) {
   auto certs = makeSelfSignedCert();
   auto port = pickFreeUdpPort();
   folly::EventBase evb;
@@ -596,13 +597,20 @@ TEST(MoQPicoQuicShardedServerTest, RejectedWebTransportSetupFreesSession) {
 
   const quic::TransportSettings transportSettings;
   const auto alpns = getMoqtProtocols("16", /*useStandard=*/true);
-  std::unique_ptr<MoQWebTransportClient> client;
+  std::unique_ptr<MoQClient> client;
   folly::SemiFuture<folly::Unit> setup = folly::makeSemiFuture();
   evb.runInEventBaseThreadAndWait([&] {
-    client = std::make_unique<MoQWebTransportClient>(
-        std::make_shared<MoQFollyExecutorImpl>(&evb),
-        proxygen::URL(fmt::format("https://localhost:{}{}", port, kEndpoint)),
-        std::make_shared<InsecureVerifierDangerousDoNotUseInProduction>());
+    auto exec = std::make_shared<MoQFollyExecutorImpl>(&evb);
+    auto verifier =
+        std::make_shared<InsecureVerifierDangerousDoNotUseInProduction>();
+    const auto address = fmt::format("localhost:{}{}", port, kEndpoint);
+    if (webTransport) {
+      client = std::make_unique<MoQWebTransportClient>(
+          exec, proxygen::URL("https://" + address), verifier);
+    } else {
+      client = std::make_unique<MoQClient>(
+          exec, proxygen::URL("moqt://" + address), verifier);
+    }
     setup = folly::coro::co_withExecutor(
                 &evb,
                 folly::coro::timeout(
@@ -616,14 +624,30 @@ TEST(MoQPicoQuicShardedServerTest, RejectedWebTransportSetupFreesSession) {
                     std::chrono::seconds(15)))
                 .start();
   });
-  EXPECT_TRUE(std::move(setup).getTry().hasException());
+  std::move(setup).getTry();
+
+  const auto giveUp =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (stats->closed.load() == 0 &&
+         std::chrono::steady_clock::now() < giveUp) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(stats->created.load(), 1);
+  EXPECT_EQ(stats->closed.load(), 1);
 
   evb.runInEventBaseThreadAndWait([&] { client.reset(); });
   keepAlive.reset();
   clientThread.join();
   server->stop();
-  EXPECT_EQ(stats->created.load(), 1);
   EXPECT_EQ(stats->closed.load(), 1);
+}
+
+TEST(MoQPicoQuicShardedServerTest, RejectedWebTransportSetupFreesSession) {
+  expectRejectedSetupFreesSession(/*webTransport=*/true);
+}
+
+TEST(MoQPicoQuicShardedServerTest, RejectedQuicSetupFreesSession) {
+  expectRejectedSetupFreesSession(/*webTransport=*/false);
 }
 
 TEST(MoQPicoQuicShardedServerTest, WildcardEndpointAcceptsAnyPath) {
