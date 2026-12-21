@@ -71,7 +71,8 @@ struct MoQSettings {
   // Subgroups that may wait for peer uni stream credit. beginSubgroup fails
   // with BLOCKED past this limit.
   size_t maxPendingUniStreams{64};
-  // Timeout for waiting for acks once a draining session has no open requests
+  // Timeout for waiting for acks once a draining session has no open requests,
+  // or for the peer to close after a GOAWAY with a new session URI
   std::chrono::milliseconds drainFlushTimeout{std::chrono::seconds(2)};
   bool rankOldestFirstGroups{false};
   bool releaseJoinLegsOnException{false};
@@ -304,8 +305,10 @@ class MoQSession : public Subscriber,
 
   // Refuses new requests. Once the open requests end, waits up to
   // MoQSettings::drainFlushTimeout for the peer to ack everything written,
-  // then closes with NO_ERROR. A GOAWAY's timeout that passes first closes
-  // with GOAWAY_TIMEOUT.
+  // then closes with NO_ERROR. After a GOAWAY with a new session URI it waits
+  // as long for the peer to close instead, because an ack does not show that
+  // the peer has read the URI. A GOAWAY's timeout that passes first closes with
+  // GOAWAY_TIMEOUT.
   void drain();
 
   void close(
@@ -1782,6 +1785,7 @@ class MoQSession : public Subscriber,
   std::vector<BufferedUniStream> bufferedPreSetupUniStreams_;
   bool draining_{false};
   bool drainFlushing_{false};
+  bool sentNewSessionUri_{false};
   std::shared_ptr<EgressAckTracker> egressTracker_{
       std::make_shared<EgressAckTracker>()};
   bool receivedGoaway_{false};

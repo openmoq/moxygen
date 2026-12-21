@@ -1170,9 +1170,7 @@ CO_TEST_P_X(GoawayDuringSetupTest, SentOnceSetupCompletes) {
     newSessionUri = goaway.newSessionUri;
     goawayReceived.post();
   });
-  // With nothing open, the server closes once the GOAWAY is flushed, which can
-  // cancel the client's setup() before it returns.
-  co_await folly::coro::co_awaitTry(setupMoQSession());
+  co_await setupMoQSession();
   co_await goawayReceived;
   EXPECT_EQ(newSessionUri, kNewSessionUri);
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
@@ -1268,6 +1266,39 @@ CO_TEST_P_X(MoQSessionTest, GoawayWithoutRequestsReachesPeer) {
   EXPECT_TRUE(clientSession_->isClosed());
   EXPECT_EQ(
       clientSession_->getCloseResult()->error, SessionCloseErrorCode::NO_ERROR);
+}
+
+// An ack does not show that the peer has read a new URI, so the peer gets to
+// close first.
+CO_TEST_P_X(MoQSessionTest, GoawayWithANewUriWaitsForThePeerToClose) {
+  co_await setupMoQSession();
+  folly::coro::Baton goawayBaton;
+  EXPECT_CALL(*clientPublisher, goaway(_)).WillOnce([&](auto) {
+    goawayBaton.post();
+  });
+
+  serverSession_->goaway(Goaway{.newSessionUri = "moqt://relay-b.example"});
+  co_await goawayBaton;
+  co_await rescheduleN(5);
+  EXPECT_FALSE(serverSession_->isClosed());
+
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+  co_await rescheduleN(5);
+  EXPECT_TRUE(serverSession_->isClosed());
+}
+
+CO_TEST_P_X(MoQSessionTest, GoawayWithANewUriClosesAPeerThatStays) {
+  co_await setupMoQSession();
+  MoQSettings moqSettings;
+  moqSettings.drainFlushTimeout = std::chrono::milliseconds(20);
+  serverSession_->setMoqSettings(moqSettings);
+  EXPECT_CALL(*clientPublisher, goaway(_));
+
+  serverSession_->goaway(Goaway{.newSessionUri = "moqt://relay-b.example"});
+  co_await folly::coro::sleep(std::chrono::milliseconds(100));
+  EXPECT_TRUE(serverSession_->isClosed());
+  EXPECT_EQ(
+      serverSession_->getCloseResult()->error, SessionCloseErrorCode::NO_ERROR);
 }
 
 CO_TEST_P_X(MoQSessionTest, Goaway) {
