@@ -244,11 +244,13 @@ SubscribeRange LocationFilter::resolve(
 
   SubscribeRange result;
   if (type_ == 1) {
-    // Largest.group + 1 - StartGroup, clamped at 0; only StartGroup 0 saturates.
+    // Largest.group + 1 - StartGroup, clamped to [0, 2^64 - 1].
     const uint64_t groupsBack = start_.group;
     uint64_t group = 0;
     if (largest && groupsBack == 0) {
-      group = saturatingAdd(largest->group, 1);
+      group = largest->group == std::numeric_limits<uint64_t>::max()
+          ? largest->group
+          : largest->group + 1;
     } else if (largest && groupsBack - 1 <= largest->group) {
       group = largest->group - (groupsBack - 1);
     }

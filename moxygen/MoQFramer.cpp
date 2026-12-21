@@ -3008,7 +3008,7 @@ void MoQFrameParser::handleRequestSpecificParams(
                             .value_or(LocationFilter::none());
   if (fetchRequest.filter.needsLargest()) {
     // A start relative to Largest Object cannot be resolved here, so leave an
-    // empty range. The session resolves or refuses the request.
+    // empty range. The session refuses the request.
     fetchRequest.args = StandaloneFetch(kLocationMin, kLocationMin);
     return;
   }

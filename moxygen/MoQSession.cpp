@@ -7171,21 +7171,16 @@ void MoQSession::onFetchImpl(
   }
   if (standalone) {
     if (fetch.filter.needsLargest()) {
-      // Draft 22 resolves a relative start in handleFetch. Later drafts refuse
-      // it; Next Object and Next Group always start past Largest Object.
-      const char* refusal = nullptr;
-      if (getDraftMajorVersion(getNegotiatedVersion()) > 22) {
-        refusal = "Fetch range is relative to Largest Object";
-      } else if (fetch.filter.relativeStartGroupsBack().value_or(0) == 0) {
-        refusal = "Fetch starts after the Largest Object";
-      }
-      if (refusal) {
-        fetchError(
-            {fetch.requestID, FetchErrorCode::INVALID_RANGE, refusal},
-            *replyContext);
-        return;
-      }
-    } else if (standalone->end <= standalone->start) {
+      // Both forms depend on Largest Object. Draft 22 allows a relative start,
+      // but each relay would resolve it against its own Largest.
+      fetchError(
+          {fetch.requestID,
+           FetchErrorCode::INVALID_RANGE,
+           "Fetch range is relative to Largest Object"},
+          *replyContext);
+      return;
+    }
+    if (standalone->end <= standalone->start) {
       // If the end object is zero this indicates a fetch for the entire
       // group, which is valid as long as the start and end group are the
       // same.
@@ -7258,48 +7253,13 @@ folly::coro::Task<void> MoQSession::handleFetch(
       co_return;
     }
     if (dependencyResult->hasError()) {
-      fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
       auto fetchErr = std::move(dependencyResult->error());
       fetchErr.requestID = requestID;
-      fetchError(fetchErr, *replyContext);
+      failFetch(*fetchPublisher, fetchErr, *replyContext);
       co_return;
     }
     fetch.fullTrackName = std::move(dependencyResult->value());
     fetchPublisher->setFullTrackName(fetch.fullTrackName);
-  }
-  if (fetch.filter.needsLargest() && publishHandler_) {
-    // A relative start counts back from this publisher's Largest Object
-    // (draft 22 §3.1.4), so make it absolute before the publisher sees it.
-    auto request = SubscribeRequest::make(
-        fetch.fullTrackName, fetch.priority, fetch.groupOrder);
-    request.requestID = requestID;
-    auto status =
-        co_await co_awaitTry(publishHandler_->trackStatus(std::move(request)));
-    if (token.isCancellationRequested()) {
-      co_return;
-    }
-    std::optional<FetchError> statusErr;
-    if (status.hasException()) {
-      statusErr = FetchError{
-          requestID,
-          FetchErrorCode::INTERNAL_ERROR,
-          status.exception().what().toStdString()};
-    } else if (status->hasError()) {
-      statusErr = std::move(status->error());
-      statusErr->requestID = requestID;
-    } else if (!status->value().largest) {
-      statusErr = FetchError{
-          requestID, FetchErrorCode::INVALID_RANGE, "No Objects published"};
-    }
-    if (statusErr) {
-      fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-      fetchError(*statusErr, *replyContext);
-      co_return;
-    }
-    fetch.filter = LocationFilter::absoluteStart(
-        fetch.filter.resolve(status->value().largest, /*isFetch=*/true).start);
-    auto [start, end] = fetch.filter.fetchRange(std::nullopt);
-    fetch.args = StandaloneFetch(start, end);
   }
   if (!fetchPublisher->getStreamPublisher() || !publishHandler_) {
     MOQ_SESSION_ERROR("Fetch Publisher killed");
@@ -7317,21 +7277,11 @@ folly::coro::Task<void> MoQSession::handleFetch(
     }
     co_return;
   }
-  if (fetchResult.hasException() || fetchResult->hasError()) {
-    // We need to call reset() in order to ensure that the
-    // StreamPublisherImpl is destructed, otherwise there could be memory
-    // leaks, since the StreamPublisherImpl and the PublisherImpl hold
-    // references to each other. This doesn't actually reset the stream
-    // unless the user wrote something to it within the fetch handler,
-    // because the stream creation is deferred until the user actually
-    // writes something to a stream.
-    fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-  }
-
   if (fetchResult.hasException()) {
     XLOG(ERR) << "Exception in Publisher callback ex="
               << fetchResult.exception().what();
-    fetchError(
+    failFetch(
+        *fetchPublisher,
         {requestID,
          FetchErrorCode::INTERNAL_ERROR,
          fetchResult.exception().what().toStdString()},
@@ -7343,7 +7293,7 @@ folly::coro::Task<void> MoQSession::handleFetch(
                << fetchResult->error().reasonPhrase;
     auto fetchErr = std::move(fetchResult->error());
     fetchErr.requestID = requestID; // In case app got it wrong
-    fetchError(fetchErr, *replyContext);
+    failFetch(*fetchPublisher, fetchErr, *replyContext);
   } else {
     auto fetchHandle = std::move(fetchResult->value());
     auto fetchOkMsg = fetchHandle->fetchOk();
@@ -8864,14 +8814,34 @@ void MoQSession::fetchOk(const FetchOk& fetchOk, ReplyContext& replyContext) {
 }
 
 void MoQSession::fetchError(const FetchError& fetchErr, ReplyContext& ctx) {
-  XLOG(DBG1) << __func__ << " sess=" << this;
-  MOQ_PUBLISHER_STATS(
-      publisherStatsCallback_, onFetchError, fetchErr.errorCode);
-
   pubTracks_.erase(fetchErr.requestID);
   SCOPE_EXIT {
     checkForCloseOnDrain();
   };
+  writeFetchError(fetchErr, ctx);
+}
+
+void MoQSession::failFetch(
+    FetchPublisherImpl& fetchPublisher,
+    const FetchError& fetchErr,
+    ReplyContext& ctx) {
+  // The reset can end a draining session's last request and close the session,
+  // so the error is written first.
+  writeFetchError(fetchErr, ctx);
+  // Breaks the reference cycle between the publisher and its stream publisher.
+  // A stream is only reset if the handler wrote to it.
+  fetchPublisher.reset(ResetStreamErrorCode::INTERNAL_ERROR);
+  // The entry remains if the handler ended the stream before failing.
+  pubTracks_.erase(fetchErr.requestID);
+  checkForCloseOnDrain();
+}
+
+void MoQSession::writeFetchError(
+    const FetchError& fetchErr,
+    ReplyContext& ctx) {
+  XLOG(DBG1) << __func__ << " sess=" << this;
+  MOQ_PUBLISHER_STATS(
+      publisherStatsCallback_, onFetchError, fetchErr.errorCode);
   auto res = ctx.writer().writeRequestError(
       ctx.writeBuf(), fetchErr, FrameType::FETCH_ERROR);
   if (!res) {
