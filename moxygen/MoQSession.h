@@ -238,12 +238,15 @@ class MoQSession : public Subscriber,
   const std::optional<SetupParameters>& getLocalSetupParams() const {
     return localSetupParams_;
   }
-  const std::optional<SetupParameters>& getPeerSetupParams() const {
+  // This and getMessageParameterExtensions are virtual so a mock session can
+  // report a peer without a SETUP exchange.
+  virtual const std::optional<SetupParameters>& getPeerSetupParams() const {
     return peerSetupParams_;
   }
   // The message parameters negotiated for this session; empty until both
   // SETUPs are known.
-  const MessageParameterExtensions& getMessageParameterExtensions() const {
+  virtual const MessageParameterExtensions& getMessageParameterExtensions()
+      const {
     return *messageParameterExtensions_;
   }
   // Accessor used by PublisherImpl and others
@@ -309,6 +312,8 @@ class MoQSession : public Subscriber,
       SessionCloseErrorCode error,
       folly::Optional<uint32_t> wtError = folly::none);
 
+  // Before SETUP completes this closes the session, except from the server's
+  // CLIENT_SETUP callbacks, where it is held until SETUP completes.
   void goaway(Goaway goaway) override;
 
   // Draft-18 request-stream GOAWAY (per-request migration): ask the peer to
@@ -1766,6 +1771,8 @@ class MoQSession : public Subscriber,
   bool setupComplete_{false};
   // Bidi streams that arrived before SETUP completed.
   TimedBatonWaiterList setupWaiters_;
+  bool inClientSetup_{false};
+  std::optional<Goaway> goawayAfterSetup_;
   bool peerControlStreamReceived_{false};
   struct BufferedUniStream {
     ReadHandleRef readHandle;

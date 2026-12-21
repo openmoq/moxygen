@@ -3923,6 +3923,10 @@ void MoQSession::goaway(Goaway goaway) {
   if (!draining_) {
     // GOAWAY is a control message, which may only follow SETUP.
     if (!setupComplete_) {
+      if (inClientSetup_) {
+        goawayAfterSetup_ = std::move(goaway);
+        return;
+      }
       close(SessionCloseErrorCode::NO_ERROR);
       return;
     }
@@ -4448,6 +4452,16 @@ void MoQSession::onServerSetup(Setup serverSetup) {
 void MoQSession::onClientSetup(Setup clientSetup) {
   MOQ_CHECK(dir_ == MoQControlCodec::Direction::SERVER);
   XLOG(DBG1) << __func__ << " sess=" << this;
+  inClientSetup_ = true;
+  // Request streams wait for SETUP and resume on the executor, so this
+  // GOAWAY precedes every request.
+  auto sendGoawayAfterSetup = folly::makeGuard([this] {
+    inClientSetup_ = false;
+    auto held = std::exchange(goawayAfterSetup_, std::nullopt);
+    if (held && setupComplete_ && !closed_) {
+      goaway(std::move(*held));
+    }
+  });
 
   auto moqtImplementation = getMoQTImplementationIfPresent(clientSetup.params);
   if (moqtImplementation) {
@@ -5928,6 +5942,15 @@ folly::coro::Task<void> MoQSession::handleSubscribe(
   //// publishHandler_
   params.eraseAllParamsOfType(TrackRequestParamKey::DELIVERY_TIMEOUT);
 
+  // The application can clear the handler while this request is queued.
+  if (!publishHandler_) {
+    subscribeError(
+        {requestID,
+         SubscribeErrorCode::INTERNAL_ERROR,
+         "No publisher callback set"},
+        *replyContext);
+    co_return;
+  }
   auto token = co_await folly::coro::co_current_cancellation_token;
   // Must run before subscribe(). The handler of a FETCH held for this
   // SUBSCRIBE is suspended on the dependency's future, so it resumes through
@@ -6735,6 +6758,13 @@ folly::coro::Task<void> MoQSession::handlePublish(
       PublishError{requestID, PublishErrorCode::INTERNAL_ERROR, ""};
   auto token = co_await folly::coro::co_current_cancellation_token;
 
+  // The application can clear the handler while this request is queued.
+  if (!subscribeHandler_) {
+    publishErr.errorCode = PublishErrorCode::NOT_SUPPORTED;
+    publishErr.reasonPhrase = "Not a subscriber";
+    publishError(publishErr, *replyContext);
+    co_return;
+  }
   try {
     // Call publish handler synchronously (now returns PublishResult)
     auto publishResult =
@@ -7391,6 +7421,16 @@ folly::coro::Task<void> MoQSession::handleTrackStatus(
   const bool sendTrackProperties =
       getDraftMajorVersion(getNegotiatedVersion()) < 22 ||
       trackStatus.includeProperties;
+  // The application can clear the handler while this request is queued.
+  if (!publishHandler_) {
+    trackStatusError(
+        {trackStatus.requestID,
+         TrackStatusErrorCode::INTERNAL_ERROR,
+         "No publisher callback set"},
+        *replyContext);
+    retireRequestID(/*signalWriteLoop=*/false);
+    co_return;
+  }
   auto token = co_await folly::coro::co_current_cancellation_token;
   auto trackStatusResult =
       co_await co_awaitTry(publishHandler_->trackStatus(trackStatus));
@@ -8993,10 +9033,13 @@ folly::coro::Task<void> MoQSession::handlePreSetupUniStream(
     co_await std::move(loop);
   } else if (setupComplete_) {
     // Setup already completed while we were reading — dispatch directly
-    co_await dataStreamReadLoop(
+    // With GCC 11, a StreamData temporary inside the co_await expression
+    // corrupted its IOBuf, so the task is created first.
+    auto loop = dataStreamReadLoop(
         std::move(session),
         std::move(readHandle),
         proxygen::WebTransport::StreamData{readBuf.move(), fin});
+    co_await std::move(loop);
   } else {
     // Data stream arrived before setup - buffer it
     static constexpr size_t kMaxBufferedPreSetupUniStreams = 100;
@@ -9460,7 +9503,7 @@ std::optional<std::string> MoQSession::getMoQTImplementationIfPresent(
 
 /*static*/
 std::string MoQSession::getMoQTImplementationString(uint64_t version) {
-  return fmt::format("Meta moxygen draft-{}", getDraftMajorVersion(version));
+  return fmt::format("openmoq moxygen draft-{}", getDraftMajorVersion(version));
 }
 
 uint64_t MoQSession::getMaxAuthTokenCacheSizeIfPresent(
