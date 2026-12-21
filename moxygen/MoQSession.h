@@ -509,9 +509,10 @@ class MoQSession : public Subscriber,
     // publisher. Returns false if the transport no longer has the stream.
     bool resetFinishedStream(uint64_t streamId, ResetStreamErrorCode error);
 
-    // Whether a delivery timer that is already armed still applies.
-    virtual bool deliveryTimeoutEnabled() const {
-      return true;
+    // Advances when the delivery timeout is turned off. A timer armed in an
+    // earlier epoch no longer applies.
+    uint64_t deliveryTimeoutEpoch() const {
+      return deliveryTimeoutEpoch_;
     }
 
     std::optional<uint64_t> requestUniStream(
@@ -641,6 +642,7 @@ class MoQSession : public Subscriber,
    protected:
     MoQSession* session_{nullptr};
     std::weak_ptr<MoQSession> weakSession_; // Outlives session_
+    uint64_t deliveryTimeoutEpoch_{0};
     FullTrackName fullTrackName_;
     RequestID requestID_;
     uint8_t subPriority_;

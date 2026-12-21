@@ -578,7 +578,8 @@ class StreamPublisherImpl
   std::optional<folly::CancellationCallback> cancelCallback_;
   proxygen::WebTransport::StreamWriteHandle* writeHandle_{nullptr};
   uint64_t streamId_{0};
-  bool finWritten_{false};
+  // The delivery timeout epoch when the FIN was written.
+  std::optional<uint64_t> finEpoch_;
   bool pendingFin_{false};
   // A fill reset while waiting for a stream finishes the reset once granted.
   std::optional<ResetStreamErrorCode> pendingReset_;
@@ -652,7 +653,7 @@ StreamPublisherImpl::StreamPublisherImpl(
                          << folly::to_underlying(errorCode);
               cancelled_ = true;
               this->reset(errorCode);
-            } else if (finWritten_ && publisher_->deliveryTimeoutEnabled()) {
+            } else if (finEpoch_ == publisher_->deliveryTimeoutEpoch()) {
               resetAfterFin(errorCode);
             }
           });
@@ -903,7 +904,7 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
         std::exchange(heldObjects_, 0) + (endsDataObject ? 1 : 0));
     if (finStream) {
       moqFrameWriter_.reportStreamFin(MoQFrameObserver::Direction::Sent);
-      finWritten_ = true;
+      finEpoch_ = publisher_->deliveryTimeoutEpoch();
       // The stream is done, so there is nothing left to pace and no write
       // handle to await on.  Report success even if the transport is blocked.
       onStreamComplete(std::nullopt);
@@ -1208,7 +1209,7 @@ void StreamPublisherImpl::reset(ResetStreamErrorCode error) {
 }
 
 void StreamPublisherImpl::resetAfterFin(ResetStreamErrorCode error) {
-  finWritten_ = false;
+  finEpoch_.reset();
   // Cancelled byte events can release the last reference.
   auto self = shared_from_this();
   deliveryTimer_->cancelAllTimers();
@@ -1929,10 +1930,6 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   bool shouldApplyDeliveryTimeout(uint64_t timeoutMs) const {
     return timeoutMs > 0 ||
         getDraftMajorVersion(session_->getNegotiatedVersion()) >= 18;
-  }
-
-  bool deliveryTimeoutEnabled() const override {
-    return deliveryTimeoutManager_.getEffectiveTimeout().has_value();
   }
 
   void onPublishOk(const PublishOk& publishOk) {
@@ -2860,6 +2857,9 @@ void MoQSession::TrackPublisherImpl::onDeliveryTimeoutChanged(
                                  : "none")
       << " requestID=" << requestID_ << " subgroups.size=" << subgroups_.size();
 
+  if (!newTimeout) {
+    ++deliveryTimeoutEpoch_;
+  }
   // Propagate to all existing subgroups
   for (const auto& [_, subgroupPublisher] : subgroups_) {
     subgroupPublisher->setDeliveryTimeout(newTimeout);

@@ -1603,7 +1603,7 @@ CO_TEST_P_X(MoQSessionTest, DeliveryTimeoutResetsSubgroupAfterPublishDone) {
 }
 
 // A REQUEST_UPDATE that turns the delivery timeout off covers a subgroup whose
-// FIN is already queued.
+// FIN is already queued, even if a later one turns it back on.
 CO_TEST_P_X(Draft18Test, DeliveryTimeoutTurnedOffSparesSubgroupAfterFin) {
   co_await setupMoQSessionForPublish(initialMaxRequestID_);
   std::shared_ptr<SubscriptionHandle> subscription;
@@ -1627,9 +1627,9 @@ CO_TEST_P_X(Draft18Test, DeliveryTimeoutTurnedOffSparesSubgroupAfterFin) {
       true,
   };
   auto publishHandle = makePublishHandle();
-  EXPECT_CALL(*publishHandle, requestUpdateCalled(_)).Times(2);
+  EXPECT_CALL(*publishHandle, requestUpdateCalled(_)).Times(3);
   EXPECT_CALL(*publishHandle, requestUpdateResult())
-      .Times(2)
+      .Times(3)
       .WillRepeatedly(testing::Return(
           folly::Expected<RequestOk, RequestError>(RequestOk{})));
   auto result = clientSession_->publish(std::move(pub), publishHandle);
@@ -1666,6 +1666,8 @@ CO_TEST_P_X(Draft18Test, DeliveryTimeoutTurnedOffSparesSubgroupAfterFin) {
 
   auto sparedStream = queueSubgroup(1);
   updated = co_await subscription->requestUpdate(timeoutUpdate(0));
+  CO_ASSERT_TRUE(updated.hasValue());
+  updated = co_await subscription->requestUpdate(timeoutUpdate(5000));
   CO_ASSERT_TRUE(updated.hasValue());
   co_await folly::coro::sleep(std::chrono::milliseconds(600));
   EXPECT_FALSE(sparedStream->getWriteErr().has_value());
