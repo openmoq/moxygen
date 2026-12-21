@@ -5,6 +5,7 @@
  */
 
 #include "moxygen/openmoq/transport/pico/PicoQuicWebTransport.h"
+#include "moxygen/openmoq/transport/pico/PicoConnectionContext.h"
 
 #include <folly/io/IOBuf.h>
 #include <folly/portability/GMock.h>
@@ -113,6 +114,49 @@ TEST_F(PicoQuicWebTransportTest, QueuedDatagramsDrainWithoutFurtherSends) {
   };
   EXPECT_THAT(frames, ElementsAre(frame('a'), frame('b'), frame('c')));
   EXPECT_FALSE(datagramReady());
+}
+
+// After a local close, picoquic's close event frees the connection's context,
+// and a second close event does not reach it.
+TEST_F(PicoQuicWebTransportTest, CloseEventAfterALocalCloseFreesTheContext) {
+  static int events;
+  events = 0;
+  auto transport = std::make_shared<PicoQuicWebTransport>(
+      cnx_, wt_->getLocalAddress(), wt_->getPeerAddress());
+  std::weak_ptr<PicoQuicWebTransport> weak = transport;
+  picoquic_set_callback(
+      cnx_,
+      [](picoquic_cnx_t* cnx,
+         uint64_t streamId,
+         uint8_t* bytes,
+         size_t length,
+         picoquic_call_back_event_t event,
+         void* ctx,
+         void* streamCtx) {
+        ++events;
+        return dispatchConnectionEvent(
+            static_cast<PicoConnectionContext*>(ctx),
+            cnx,
+            streamId,
+            bytes,
+            length,
+            event,
+            streamCtx);
+      },
+      new PicoConnectionContext{.webTransport = std::move(transport)});
+
+  weak.lock()->closeSession(0);
+  EXPECT_FALSE(weak.expired());
+  auto deliver = [this](picoquic_call_back_event_t event) {
+    return cnx_->callback_fn(
+        cnx_, 0, nullptr, 0, event, cnx_->callback_ctx, nullptr);
+  };
+  deliver(picoquic_callback_stream_data);
+  EXPECT_FALSE(weak.expired());
+  deliver(picoquic_callback_close);
+  EXPECT_TRUE(weak.expired());
+  deliver(picoquic_callback_close);
+  EXPECT_EQ(events, 2);
 }
 
 } // namespace moxygen::test

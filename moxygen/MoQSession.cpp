@@ -11,11 +11,11 @@
 #include <folly/concurrency/ProcessLocalUniqueId.h>
 #include <folly/coro/Baton.h>
 #include <folly/coro/Collect.h>
-#include <folly/coro/SharedPromise.h>
 #include <folly/futures/Future.h>
 #include <quic/common/CircularDeque.h>
 #include <quic/priority/HTTPPriorityQueue.h>
 #include <moxygen/BidiStreamControl.h>
+#include <moxygen/MoQCheck.h>
 #include <moxygen/MoQTrackProperties.h>
 #include <moxygen/ReplyContext.h>
 #include <moxygen/events/MoQDeliveryTimeoutManager.h>
@@ -25,7 +25,6 @@
 #include <folly/logging/xlog.h>
 
 #include <algorithm>
-#include <map>
 #include <utility>
 
 namespace {
@@ -141,14 +140,22 @@ StreamPriority getStreamPriority(
   return {urgency, order};
 }
 
+// Builds the error a failed publish-path call returns; nothing is sent to the
+// peer (unlike MoQSession::publishError).
+folly::Unexpected<MoQPublishError> publishFailure(
+    MoQPublishError::Code code,
+    const char* msg) {
+  return folly::makeUnexpected(MoQPublishError(code, msg));
+}
+
 // Helper function to validate priority from application is set.
 // Applications must always provide a set priority value.
 folly::Expected<folly::Unit, MoQPublishError> validatePrioritySet(
     const std::optional<uint8_t>& priority) {
   if (!priority.has_value()) {
-    return folly::makeUnexpected(MoQPublishError(
+    return publishFailure(
         MoQPublishError::API_ERROR,
-        "Application must provide a priority value (cannot be unset)"));
+        "Application must provide a priority value (cannot be unset)");
   }
   return folly::unit;
 }
@@ -264,8 +271,7 @@ class StreamPublisherImpl
       bool finFetch,
       bool forwardingPreferenceIsDatagram = false) override {
     if (!setGroupAndSubgroup(groupID, subgroupID)) {
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::API_ERROR, "Group moved back"));
+      return publishFailure(MoQPublishError::API_ERROR, "Group moved back");
     }
     header_.status = ObjectStatus::NORMAL;
     return objectImpl(
@@ -284,8 +290,7 @@ class StreamPublisherImpl
       Payload initialPayload,
       Extensions extensions) override {
     if (!setGroupAndSubgroup(groupID, subgroupID)) {
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::API_ERROR, "Group moved back"));
+      return publishFailure(MoQPublishError::API_ERROR, "Group moved back");
     }
     header_.status = ObjectStatus::NORMAL;
     return beginObject(
@@ -298,8 +303,7 @@ class StreamPublisherImpl
       uint64_t objectID,
       bool finFetch) override {
     if (!setGroupAndSubgroup(groupID, subgroupID)) {
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::API_ERROR, "Group moved back"));
+      return publishFailure(MoQPublishError::API_ERROR, "Group moved back");
     }
     return publishStatus(
         objectID, ObjectStatus::END_OF_GROUP, noExtensions(), finFetch);
@@ -309,8 +313,7 @@ class StreamPublisherImpl
       uint64_t subgroupID,
       uint64_t objectID) override {
     if (!setGroupAndSubgroup(groupID, subgroupID)) {
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::API_ERROR, "Group moved back"));
+      return publishFailure(MoQPublishError::API_ERROR, "Group moved back");
     }
     return endOfTrackAndGroup(objectID);
   }
@@ -318,8 +321,7 @@ class StreamPublisherImpl
   folly::Expected<folly::Unit, MoQPublishError> endOfFetch() override {
     if (!writeHandle_) {
       if (streamComplete_) {
-        return folly::makeUnexpected(
-            MoQPublishError(MoQPublishError::CANCELLED, "Fetch cancelled"));
+        return publishFailure(MoQPublishError::CANCELLED, "Fetch cancelled");
       }
       auto res = ensureWriteHandle();
       if (!res) {
@@ -729,10 +731,10 @@ StreamPublisherImpl::StreamPublisherImpl(
 
 void StreamPublisherImpl::setWriteHandle(
     proxygen::WebTransport::StreamWriteHandle* writeHandle) {
-  XCHECK(publisher_);
-  XCHECK(!streamComplete_);
-  XCHECK(!writeHandle_);
-  XCHECK(writeHandle);
+  MOQ_CHECK(publisher_);
+  MOQ_CHECK(!streamComplete_);
+  MOQ_CHECK(!writeHandle_);
+  MOQ_CHECK(writeHandle);
   writeHandle_ = writeHandle;
   moqFrameWriter_.bindStream(writeHandle_->getID());
 
@@ -757,7 +759,7 @@ void StreamPublisherImpl::setWriteHandle(
 
 void StreamPublisherImpl::onStreamComplete(
     std::optional<ResetStreamErrorCode> resetError) {
-  XCHECK_EQ(writeHandle_, nullptr);
+  MOQ_CHECK(!writeHandle_);
   streamComplete_ = true;
 
   if (publisher_) {
@@ -772,23 +774,23 @@ StreamPublisherImpl::validatePublish(
   if (!subgroupOptions_.hasExtensions && !extensions.empty()) {
     XLOG(ERR) << "Extensions on a subgroup opened without them sgp=" << this;
     reset(ResetStreamErrorCode::INTERNAL_ERROR);
-    return folly::makeUnexpected(MoQPublishError(
+    return publishFailure(
         MoQPublishError::API_ERROR,
-        "Extensions on a subgroup opened with includeExtensions=false"));
+        "Extensions on a subgroup opened with includeExtensions=false");
   }
   if (currentLengthRemaining_) {
     XLOG(ERR) << "Still publishing previous object sgp=" << this;
     reset(ResetStreamErrorCode::INTERNAL_ERROR);
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Previous object incomplete"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Previous object incomplete");
   }
   if (header_.id != std::numeric_limits<uint64_t>::max() &&
       objectID <= header_.id) {
     XLOG(ERR) << "Object ID not advancing header_.id=" << header_.id
               << " objectID=" << objectID << " sgp=" << this;
     reset(ResetStreamErrorCode::INTERNAL_ERROR);
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Object ID not advancing in subgroup"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Object ID not advancing in subgroup");
   }
   return ensureWriteHandle();
 }
@@ -828,13 +830,12 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
   if (streamType_ != StreamType::FETCH_HEADER &&
       !publisher_->canBufferBytes(newBytes)) {
     publisher_->onTooManyBytesBuffered();
-    return folly::makeUnexpected(
-        MoQPublishError(MoQPublishError::TOO_FAR_BEHIND, "Too far behind"));
+    return publishFailure(MoQPublishError::TOO_FAR_BEHIND, "Too far behind");
   }
 
   if (!writeHandle_ && !waitingForStream()) {
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::CANCELLED, "Cancelled: writeCurrentObject"));
+    return publishFailure(
+        MoQPublishError::CANCELLED, "Cancelled: writeCurrentObject");
   }
   counts().onQueued(newBytes, std::exchange(unqueuedPayload_, 0));
 
@@ -862,8 +863,8 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
     publisher_->onBytesBuffered(newBytes);
     pendingBytesBuffered_ += newBytes;
     if (streamType_ == StreamType::FETCH_HEADER) {
-      return folly::makeUnexpected(MoQPublishError(
-          MoQPublishError::BLOCKED, "Waiting for uni stream credit"));
+      return publishFailure(
+          MoQPublishError::BLOCKED, "Waiting for uni stream credit");
     }
     return folly::unit;
   }
@@ -890,7 +891,7 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
   }
   auto writeRes = writeHandle->writeStreamData(
       writeBuf_.move(), finStream, deliveryCallback);
-  if (writeRes.hasValue()) {
+  if (const auto* fcState = writeRes.get_pointer()) {
     counts().onWritten(
         writtenBytes,
         std::exchange(heldObjects_, 0) + (endsDataObject ? 1 : 0));
@@ -905,9 +906,8 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
     // written; BLOCKED tells the publisher to await readiness before the next
     // write.
     if (streamType_ == StreamType::FETCH_HEADER &&
-        *writeRes == proxygen::WebTransport::FCState::BLOCKED) {
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::BLOCKED, "Transport blocked"));
+        *fcState == proxygen::WebTransport::FCState::BLOCKED) {
+      return publishFailure(MoQPublishError::BLOCKED, "Transport blocked");
     }
     return folly::unit;
   }
@@ -919,8 +919,7 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
   }
   counts().bytesDropped += writtenBytes;
   reset(ResetStreamErrorCode::INTERNAL_ERROR);
-  return folly::makeUnexpected(
-      MoQPublishError(MoQPublishError::WRITE_ERROR, "write error"));
+  return publishFailure(MoQPublishError::WRITE_ERROR, "write error");
 }
 
 folly::Expected<ObjectPublishStatus, MoQPublishError>
@@ -930,16 +929,15 @@ StreamPublisherImpl::validateObjectPublishAndUpdateState(
   auto length = payload ? payload->computeChainDataLength() : 0;
   if (!currentLengthRemaining_) {
     XLOG(ERR) << "Not publishing object sgp=" << this;
-    return folly::makeUnexpected(
-        MoQPublishError(MoQPublishError::API_ERROR, "Not publishing object"));
+    return publishFailure(MoQPublishError::API_ERROR, "Not publishing object");
   }
   if (length > *currentLengthRemaining_) {
     XLOG(ERR) << "Length=" << length
               << " exceeds remaining=" << *currentLengthRemaining_
               << " sgp=" << this;
     reset(ResetStreamErrorCode::INTERNAL_ERROR);
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Length exceeds remaining in object"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Length exceeds remaining in object");
   }
   *currentLengthRemaining_ -= length;
   if (*currentLengthRemaining_ == 0) {
@@ -949,8 +947,8 @@ StreamPublisherImpl::validateObjectPublishAndUpdateState(
     XLOG(ERR) << "finStream with length remaining=" << *currentLengthRemaining_
               << " sgp=" << this;
     reset(ResetStreamErrorCode::INTERNAL_ERROR);
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "finStream with open object"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "finStream with open object");
   }
   return ObjectPublishStatus::IN_PROGRESS;
 }
@@ -1045,8 +1043,8 @@ StreamPublisherImpl::objectPayload(Payload payload, bool finStream) {
   }
   if (!writeHandle_) {
     if (!waitingForStream() || pendingFin_) {
-      return folly::makeUnexpected(MoQPublishError(
-          MoQPublishError::CANCELLED, "Cancelled objectPayload"));
+      return publishFailure(
+          MoQPublishError::CANCELLED, "Cancelled objectPayload");
     }
     auto res = ensureWriteHandle();
     if (!res) {
@@ -1065,7 +1063,7 @@ StreamPublisherImpl::objectPayload(Payload payload, bool finStream) {
   bool entireObjectWritten = (!currentLengthRemaining_.has_value());
   auto writeRes = writeToStream(finStream, entireObjectWritten);
   if (writeRes.hasValue()) {
-    return validateObjectPublishRes.value();
+    return validateObjectPublishRes;
   } else {
     return folly::makeUnexpected(writeRes.error());
   }
@@ -1130,8 +1128,8 @@ StreamPublisherImpl::endOfSubgroup() {
   if (currentLengthRemaining_) {
     XLOG(ERR) << "Still publishing previous object sgp=" << this;
     reset(ResetStreamErrorCode::INTERNAL_ERROR);
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Previous object incomplete"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Previous object incomplete");
   }
   if (!writeBuf_.empty()) {
     XLOG(WARN) << "No objects published on subgroup=" << header_;
@@ -1206,27 +1204,26 @@ StreamPublisherImpl::awaitReadyToConsume() {
         ? nullptr
         : publisher_->getWebTransport();
     if (!wt) {
-      return folly::makeUnexpected(
-          MoQPublishError(MoQPublishError::CANCELLED, "Fetch cancelled"));
+      return publishFailure(MoQPublishError::CANCELLED, "Fetch cancelled");
     }
     // A FETCH stream is created by its first write, so only held writes wait.
     if (!waitingForStream()) {
       return folly::makeSemiFuture<uint64_t>(0);
     }
     if (streamRequest_->readiness.valid()) {
-      return folly::makeUnexpected(MoQPublishError(
-          MoQPublishError::API_ERROR, "awaitReadyToConsume already pending"));
+      return publishFailure(
+          MoQPublishError::API_ERROR, "awaitReadyToConsume already pending");
     }
     auto [promise, future] = folly::makePromiseContract<uint64_t>();
     streamRequest_->readiness = std::move(promise);
     return std::move(future);
   }
-  auto writableFuture = writeHandle_->awaitWritable();
+  auto awaitRes = writeHandle_->awaitWritable();
+  auto* writableFuture = awaitRes.get_pointer();
   if (!writableFuture) {
-    return folly::makeUnexpected(
-        MoQPublishError(MoQPublishError::WRITE_ERROR, "awaitWritable failed"));
+    return publishFailure(MoQPublishError::WRITE_ERROR, "awaitWritable failed");
   }
-  return std::move(writableFuture.value());
+  return std::move(*writableFuture);
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
@@ -1236,22 +1233,22 @@ StreamPublisherImpl::ensureWriteHandle() {
   }
   if (streamComplete_ || pendingReset_) {
     if (cancelled_) {
-      return folly::makeUnexpected(MoQPublishError(
-          MoQPublishError::CANCELLED, "Write after stream cancelled"));
+      return publishFailure(
+          MoQPublishError::CANCELLED, "Write after stream cancelled");
     }
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Write after stream complete or reset"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Write after stream complete or reset");
   }
-  XCHECK(publisher_) << "publisher_ has not been set";
+  MOQ_CHECK(publisher_) << "publisher_ has not been set";
   auto wt = publisher_->getWebTransport();
   if (!wt) {
     XLOG(ERR) << "Trying to publish after fetchCancel";
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Publish after fetchCancel"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Publish after fetchCancel");
   }
   if (pendingFin_) {
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Write after end of FETCH"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Write after end of FETCH");
   }
 
   if (waitingForStream()) {
@@ -1266,11 +1263,11 @@ StreamPublisherImpl::ensureWriteHandle() {
       header_.group, header_.subgroup, *header_.priority);
   // Streams already waiting for credit go first.
   if (publisher_->numUniStreamRequests() == 0) {
-    if (auto stream = wt->createUniStream()) {
-      XLOG(DBG4) << "New stream created, id: " << stream.value()->getID()
+    if (auto* stream = wt->createUniStream().value_or(nullptr)) {
+      XLOG(DBG4) << "New stream created, id: " << stream->getID()
                  << " tp=" << this;
-      stream.value()->setPriority(priority);
-      setWriteHandle(*stream);
+      stream->setPriority(priority);
+      setWriteHandle(stream);
       return folly::unit;
     }
   }
@@ -1281,8 +1278,8 @@ StreamPublisherImpl::ensureWriteHandle() {
 
 void StreamPublisherImpl::requestStream(
     quic::PriorityQueue::Priority priority) {
-  XCHECK(!writeHandle_);
-  XCHECK(!streamRequest_);
+  MOQ_CHECK(!writeHandle_);
+  MOQ_CHECK(!streamRequest_);
   // The owner keeps this alive while it waits. The destructor cancels.
   auto id = publisher_->requestUniStream(
       priority,
@@ -1322,7 +1319,7 @@ void StreamPublisherImpl::onStreamGranted(
     proxygen::WebTransport::StreamWriteHandle* writeHandle,
     quic::PriorityQueue::Priority priority) {
   auto request = std::exchange(streamRequest_, std::nullopt);
-  XCHECK(request);
+  MOQ_CHECK(request);
   if (!writeHandle) {
     if (request->readiness.valid()) {
       request->readiness.setException(std::runtime_error("No uni stream"));
@@ -1482,38 +1479,29 @@ class RequestUpdateSequencer {
   bool dispatchScheduled_{false};
 };
 
-// Runs a handle's requestUpdate on the session executor. An exception becomes
-// INTERNAL_ERROR with exceptionPhrase, or the exception text if that is empty.
-void startRequestUpdate(
-    MoQSession& session,
+// Awaits a handle's requestUpdate task and passes its result to done. An
+// exception becomes INTERNAL_ERROR with exceptionPhrase, or the exception text
+// if that is empty.
+folly::coro::Task<void> runRequestUpdate(
     // The task may outlive the publisher's reference to the handle.
     std::shared_ptr<void> handle,
     folly::coro::Task<RequestUpdateSequencer::Result> task,
     RequestID requestID,
     std::string exceptionPhrase,
     folly::Function<void(RequestUpdateSequencer::Result)> done) {
-  folly::coro::co_withExecutor(
-      session.getExecutor(),
-      folly::coro::co_withCancellation(
-          session.getCancelToken(), std::move(task)))
-      .start([requestID,
-              handle = std::move(handle),
-              exceptionPhrase = std::move(exceptionPhrase),
-              done = std::move(done)](
-                 folly::Try<RequestUpdateSequencer::Result>&& result) mutable {
-        if (result.hasException()) {
-          auto what = result.exception().what().toStdString();
-          XLOG(ERR) << "Exception in requestUpdate ex=" << what;
-          done(
-              folly::makeUnexpected(
-                  RequestError{
-                      requestID,
-                      RequestErrorCode::INTERNAL_ERROR,
-                      exceptionPhrase.empty() ? what : exceptionPhrase}));
-          return;
-        }
-        done(std::move(*result));
-      });
+  auto result = co_await folly::coro::co_awaitTry(std::move(task));
+  if (result.hasException()) {
+    auto what = result.exception().what().toStdString();
+    XLOG(ERR) << "Exception in requestUpdate ex=" << what;
+    done(
+        folly::makeUnexpected(
+            RequestError{
+                requestID,
+                RequestErrorCode::INTERNAL_ERROR,
+                exceptionPhrase.empty() ? what : exceptionPhrase}));
+    co_return;
+  }
+  done(std::move(*result));
 }
 
 bool hasLargestObject(const std::vector<Parameter>& params) {
@@ -1523,17 +1511,13 @@ bool hasLargestObject(const std::vector<Parameter>& params) {
   });
 }
 
-// Waits for a SemiFuture whose producer ignores cancellation.  Completes on
-// exec with the SemiFuture's outcome (its value dropped), or with
-// OperationCancelled as soon as the awaiting coroutine is cancelled; the
-// SemiFuture then runs on unobserved.  The same result as
-// folly::coro::detachOnCancel, without starting a coroutine per wait.
+// Like folly::coro::detachOnCancel, without a coroutine per wait.  The
+// continuation runs inline because the producer can outlive the session's
+// executor; the awaiting coroutine must keep its own executor alive.
 template <typename T>
-folly::coro::Future<void> cancellableWait(
-    folly::SemiFuture<T> future,
-    folly::Executor* exec) {
+folly::coro::Future<void> cancellableWait(folly::SemiFuture<T> future) {
   auto [promise, wait] = folly::coro::makePromiseContract<void>();
-  std::move(future).via(exec).thenTry(
+  std::move(future).toUnsafeFuture().thenTryInline(
       [completionPromise = std::move(promise)](folly::Try<T>&& result) mutable {
         if (result.hasException()) {
           completionPromise.setException(std::move(result.exception()));
@@ -1679,9 +1663,9 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   folly::Expected<folly::Unit, MoQPublishError> setTrackAlias(
       TrackAlias trackAlias) override {
     if (trackAlias_ && trackAlias != *trackAlias_) {
-      return folly::makeUnexpected(MoQPublishError(
+      return publishFailure(
           MoQPublishError::API_ERROR,
-          "Track Alias already set to different value"));
+          "Track Alias already set to different value");
     }
     // TODO: there's now way to verify which aliases are already in use from the
     // publisher side
@@ -1830,20 +1814,21 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
     auto handle = subscriptionHandle_;
     auto updateID = requestUpdate.requestID;
     auto task = handle->requestUpdate(std::move(requestUpdate));
-    startRequestUpdate(
-        session,
-        std::move(handle),
-        std::move(task),
-        updateID,
-        "",
-        [weakSelf = std::weak_ptr<PublisherImpl>(shared_from_this()),
-         batch,
-         pausing](RequestUpdateSequencer::Result result) mutable {
-          if (auto self = weakSelf.lock()) {
-            std::static_pointer_cast<TrackPublisherImpl>(self)
-                ->onRequestUpdateDone(batch, std::move(result), pausing);
-          }
-        });
+    session.startDetached(
+        session.getCancelToken(),
+        runRequestUpdate(
+            std::move(handle),
+            std::move(task),
+            updateID,
+            "",
+            [weakSelf = std::weak_ptr<PublisherImpl>(shared_from_this()),
+             batch,
+             pausing](RequestUpdateSequencer::Result result) mutable {
+              if (auto self = weakSelf.lock()) {
+                std::static_pointer_cast<TrackPublisherImpl>(self)
+                    ->onRequestUpdateDone(batch, std::move(result), pausing);
+              }
+            }));
   }
 
   void onRequestUpdateDone(
@@ -1868,7 +1853,8 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
 
   void respondToRequestUpdates(RequestUpdateSequencer::Batch& batch) {
     auto existingRequestID = requestID_;
-    if (batch.result->hasError()) {
+    auto* updateOk = batch.result->get_pointer();
+    if (!updateOk) {
       // Only the newest update in a failed batch gets an error.
       auto updateErr = std::move(batch.result->error());
       XLOG(ERR) << "requestUpdate failed: " << updateErr.reasonPhrase
@@ -1884,7 +1870,7 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
           .trackProperties = {}};
       if (updateRequestID == batch.newestRequestID) {
         reqOk.requestSpecificParams =
-            std::move(batch.result->value().requestSpecificParams);
+            std::move(updateOk->requestSpecificParams);
       }
       // On a resume the params already hold the track's largest, which can be
       // ahead of what this subscription delivered.
@@ -2010,7 +1996,7 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
       return;
     }
     if (!subscriptionHandle_) {
-      XCHECK(replyContext_);
+      MOQ_CHECK(replyContext_);
       session->subscribeError(
           {pubDone.requestID, SubscribeErrorCode::INTERNAL_ERROR, "terminate"},
           *replyContext_);
@@ -2155,8 +2141,8 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   // Largest object published so far; advances as objects are written and is
   // reported in REQUEST_UPDATE acks. Seeded from the SUBSCRIBE_OK largest.
   std::optional<AbsoluteLocation> largest_;
-  std::map<uint64_t, uint64_t> groupRanks_;
-  quic::CircularDeque<uint64_t> groupRankOrder_;
+  // (group, rank) pairs, oldest first, at most kGroupRankWindow.
+  std::vector<std::pair<uint64_t, uint64_t>> groupRanks_;
 };
 
 class MoQSession::FetchPublisherImpl : public MoQSession::PublisherImpl {
@@ -2370,19 +2356,20 @@ class MoQSession::FetchPublisherImpl : public MoQSession::PublisherImpl {
       auto handle = handle_;
       auto updateID = batch->update.requestID;
       auto task = handle->requestUpdate(std::move(batch->update));
-      startRequestUpdate(
-          session,
-          std::move(handle),
-          std::move(task),
-          updateID,
-          "Exception in requestUpdate",
-          [weakSelf = std::weak_ptr<PublisherImpl>(shared_from_this()),
-           batch](RequestUpdateSequencer::Result result) mutable {
-            if (auto self = weakSelf.lock()) {
-              std::static_pointer_cast<FetchPublisherImpl>(self)
-                  ->onRequestUpdateDone(batch, std::move(result));
-            }
-          });
+      session.startDetached(
+          session.getCancelToken(),
+          runRequestUpdate(
+              std::move(handle),
+              std::move(task),
+              updateID,
+              "Exception in requestUpdate",
+              [weakSelf = std::weak_ptr<PublisherImpl>(shared_from_this()),
+               batch](RequestUpdateSequencer::Result result) mutable {
+                if (auto self = weakSelf.lock()) {
+                  std::static_pointer_cast<FetchPublisherImpl>(self)
+                      ->onRequestUpdateDone(batch, std::move(result));
+                }
+              }));
     }
   }
 
@@ -2494,16 +2481,14 @@ folly::Expected<std::shared_ptr<FetchConsumer>, MoQPublishError>
 MoQSession::TrackPublisherImpl::beginFill(RequestID requestID) {
   auto it = requestedFills_.find(requestID);
   if (it == requestedFills_.end()) {
-    return folly::makeUnexpected(
-        MoQPublishError(MoQPublishError::API_ERROR, "No fill requested"));
+    return publishFailure(MoQPublishError::API_ERROR, "No fill requested");
   }
   auto fill = it->second;
   requestedFills_.erase(it);
   // A paused subscription does not open a fill stream, including a fill that
   // arrives with the pause.
   if (!session_ || !forward_ || pendingPauseID_ || publishEnded()) {
-    return folly::makeUnexpected(
-        MoQPublishError(MoQPublishError::CANCELLED, "Not delivering"));
+    return publishFailure(MoQPublishError::CANCELLED, "Not delivering");
   }
   return session_->openFillStream(
       std::static_pointer_cast<TrackPublisherImpl>(shared_from_this()),
@@ -2535,29 +2520,27 @@ MoQSession::TrackPublisherImpl::beginSubgroup(
     bool includeExtensions,
     TrackConsumer::BeginSubgroupOptions options) {
   if (!trackAlias_) {
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Must set track alias first"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Must set track alias first");
   }
   if (!forward_) {
-    return folly::makeUnexpected(MoQPublishError(
+    return publishFailure(
         MoQPublishError::API_ERROR,
-        "Cannot create subgroups for subscriptions with forward flag set to false"));
+        "Cannot create subgroups for subscriptions with forward flag set to false");
   }
 
   auto wt = getWebTransport();
   if (!wt || publishEnded()) {
     XLOG(ERR) << "Trying to publish after publishDone";
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Publish after publishDone"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Publish after publishDone");
   }
   auto priority =
       elementPriority(groupID, subgroupID, pubPriority, groupRank(groupID));
   proxygen::WebTransport::StreamWriteHandle* writeHandle = nullptr;
   // Streams already waiting for credit go first.
   if (numUniStreamRequests() == 0) {
-    if (auto stream = wt->createUniStream()) {
-      writeHandle = stream.value();
-    }
+    writeHandle = wt->createUniStream().value_or(nullptr);
   }
   if (writeHandle) {
     XLOG(DBG4) << "New stream created, id: " << writeHandle->getID()
@@ -2567,8 +2550,8 @@ MoQSession::TrackPublisherImpl::beginSubgroup(
       numUniStreamRequests() >=
       session_->getMoqSettings().maxPendingUniStreams) {
     XLOG(ERR) << "Failed to create uni stream tp=" << this;
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::BLOCKED, "Failed to create uni stream."));
+    return publishFailure(
+        MoQPublishError::BLOCKED, "Failed to create uni stream.");
   } else {
     XLOG(DBG4) << "No uni stream credit, subgroup waits tp=" << this;
   }
@@ -2607,24 +2590,33 @@ MoQSession::TrackPublisherImpl::beginSubgroup(
 }
 
 std::optional<uint64_t> MoQSession::TrackPublisherImpl::groupRank(
-    uint64_t groupID) {
+    const uint64_t groupID) {
   if (!session_->getMoqSettings().rankOldestFirstGroups ||
       getGroupOrder() != GroupOrder::OldestFirst) {
     return std::nullopt;
   }
-  auto it = groupRanks_.lower_bound(groupID);
-  if (it != groupRanks_.end() && it->first == groupID) {
-    return it->second;
+  // Nearest newer and nearest older group in the window.
+  const std::pair<uint64_t, uint64_t>* above = nullptr;
+  const std::pair<uint64_t, uint64_t>* below = nullptr;
+  for (const auto& entry : groupRanks_) {
+    if (entry.first == groupID) {
+      return entry.second;
+    }
+    if (entry.first > groupID) {
+      if (!above || entry.first < above->first) {
+        above = &entry;
+      }
+    } else if (!below || entry.first > below->first) {
+      below = &entry;
+    }
   }
-  uint64_t rank = it == groupRanks_.end() ? session_->nextGroupRank_++
-      : it == groupRanks_.begin()         ? it->second
-                                          : std::prev(it)->second;
-  groupRanks_.emplace_hint(it, groupID, rank);
-  groupRankOrder_.push_back(groupID);
-  if (groupRankOrder_.size() > kGroupRankWindow) {
-    groupRanks_.erase(groupRankOrder_.front());
-    groupRankOrder_.pop_front();
+  uint64_t rank = !above ? session_->nextGroupRank_++
+      : !below           ? above->second
+                         : below->second;
+  if (groupRanks_.size() == kGroupRankWindow) {
+    groupRanks_.erase(groupRanks_.begin());
   }
+  groupRanks_.emplace_back(groupID, rank);
   return rank;
 }
 
@@ -2632,8 +2624,8 @@ folly::Expected<folly::SemiFuture<folly::Unit>, MoQPublishError>
 MoQSession::TrackPublisherImpl::awaitStreamCredit() {
   auto wt = getWebTransport();
   if (!wt || publishEnded()) {
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "awaitStreamCredit after publishDone"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "awaitStreamCredit after publishDone");
   }
   return session_->awaitUniStreamCredit();
 }
@@ -2685,20 +2677,20 @@ MoQSession::TrackPublisherImpl::objectStream(
     Payload payload,
     bool lastInGroup) {
   if (!trackAlias_) {
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Must set track alias first"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Must set track alias first");
   }
   // Validate that application provided a priority value
   auto priorityValidation = validatePrioritySet(objHeader.priority);
   if (priorityValidation.hasError()) {
     return folly::makeUnexpected(std::move(priorityValidation.error()));
   }
-  XCHECK(objHeader.status == ObjectStatus::NORMAL || !payload);
+  MOQ_CHECK(objHeader.status == ObjectStatus::NORMAL || !payload);
   Extensions extensions = objHeader.extensions;
   TrackConsumer::BeginSubgroupOptions options;
   options.containsLastInGroup = lastInGroup;
   options.beginsWithFirstObject = true;
-  auto subgroup = beginSubgroup(
+  auto subgroupRes = beginSubgroup(
       objHeader.group,
       objHeader.subgroup,
       *objHeader.priority,
@@ -2706,24 +2698,25 @@ MoQSession::TrackPublisherImpl::objectStream(
                                          : SubgroupIDFormat::Present,
       !extensions.empty(),
       options);
-  if (subgroup.hasError()) {
-    return folly::makeUnexpected(std::move(subgroup.error()));
+  auto* subgroup = subgroupRes.get_pointer();
+  if (!subgroup) {
+    return folly::makeUnexpected(std::move(subgroupRes.error()));
   }
 
+  SubgroupConsumer& consumer = **subgroup;
   switch (objHeader.status) {
     case ObjectStatus::NORMAL:
-      return subgroup.value()->object(
+      return consumer.object(
           objHeader.id,
           std::move(payload),
           extensions,
           /*finSubgroup=*/true);
     case ObjectStatus::END_OF_GROUP:
-      return subgroup.value()->endOfGroup(objHeader.id);
+      return consumer.endOfGroup(objHeader.id);
     case ObjectStatus::END_OF_TRACK:
-      return subgroup.value()->endOfTrackAndGroup(objHeader.id);
+      return consumer.endOfTrackAndGroup(objHeader.id);
   }
-  return folly::makeUnexpected(
-      MoQPublishError(MoQPublishError::WRITE_ERROR, "unreachable"));
+  return publishFailure(MoQPublishError::WRITE_ERROR, "unreachable");
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
@@ -2732,8 +2725,8 @@ MoQSession::TrackPublisherImpl::datagram(
     Payload payload,
     bool lastInGroup) {
   if (!trackAlias_) {
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Must set track alias first"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Must set track alias first");
   }
   // Validate that application provided a priority value
   auto priorityValidation = validatePrioritySet(header.priority);
@@ -2741,15 +2734,15 @@ MoQSession::TrackPublisherImpl::datagram(
     return folly::makeUnexpected(std::move(priorityValidation.error()));
   }
   if (!forward_) {
-    return folly::makeUnexpected(MoQPublishError(
+    return publishFailure(
         MoQPublishError::API_ERROR,
-        "Cannot send datagrams for subscriptions with forward flag set to false"));
+        "Cannot send datagrams for subscriptions with forward flag set to false");
   }
   auto wt = getWebTransport();
   if (!wt || publishEnded()) {
     XLOG(ERR) << "Trying to publish after publishDone";
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "Publish after publishDone"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "Publish after publishDone");
   }
 
   // Elide priority if it matches publisher priority
@@ -2781,8 +2774,7 @@ MoQSession::TrackPublisherImpl::datagram(
   auto wireBytes = writeBuf.chainLength();
   auto res = wt->sendDatagram(writeBuf.move());
   if (res.hasError()) {
-    return folly::makeUnexpected(
-        MoQPublishError(MoQPublishError::WRITE_ERROR, "sendDatagram failed"));
+    return publishFailure(MoQPublishError::WRITE_ERROR, "sendDatagram failed");
   }
   if (header.status == ObjectStatus::NORMAL) {
     trackStats_->onDatagram(header.group, payloadLength);
@@ -2799,8 +2791,8 @@ MoQSession::TrackPublisherImpl::datagram(
 folly::Expected<folly::Unit, MoQPublishError>
 MoQSession::TrackPublisherImpl::publishDone(PublishDone pubDone) {
   if (publishEnded() || !session_) {
-    return folly::makeUnexpected(MoQPublishError(
-        MoQPublishError::API_ERROR, "publishDone twice or after close"));
+    return publishFailure(
+        MoQPublishError::API_ERROR, "publishDone twice or after close");
   }
   pubDone.requestID = requestID_;
   // Waiting subgroups still deliver after TRACK_ENDED or SUBSCRIPTION_ENDED.
@@ -3111,7 +3103,7 @@ class MoQSession::SubscribeTrackReceiveState
   }
 
   void streamCountTimeoutExpired() {
-    XCHECK(pendingPublishDone_) << "Why is there no pendingPublishDone_";
+    MOQ_CHECK(pendingPublishDone_) << "Why is there no pendingPublishDone_";
     XLOG(DBG0) << "Delivering PUBLISH_DONE after timeout, have=" << streamCount_
                << " expected=" << pendingPublishDone_->streamCount;
     deliverPublishDoneAndRemove();
@@ -3637,18 +3629,14 @@ void MoQSession::cleanup() {
   for (auto& waiter : std::exchange(uniStreamCreditWaiters_, {})) {
     waiter.setException(std::runtime_error("session closed"));
   }
-  auto joiningDependencies = std::move(joiningDependencies_);
-  joiningDependencies_.clear();
   numJoiningDependencies_ = 0;
-  for (auto& [_, dependencies] : joiningDependencies) {
-    for (auto& dependency : dependencies) {
-      dependency->resolve(
-          folly::makeUnexpected(
-              FetchError{
-                  RequestID(0),
-                  FetchErrorCode::INTERNAL_ERROR,
-                  "session closed"}));
-    }
+  for (auto& dependency : std::exchange(joiningDependencies_, {})) {
+    dependency->resolve(
+        folly::makeUnexpected(
+            FetchError{
+                RequestID(0),
+                FetchErrorCode::INTERNAL_ERROR,
+                "session closed"}));
   }
   while (!fetches_.empty()) {
     auto it = fetches_.begin();
@@ -3862,24 +3850,24 @@ void MoQSession::start() {
   if (useUniControlStreams(negotiatedVersion_)) {
     // Uni control mode: both client and server open a uni stream for outgoing
     // control messages
-    auto us = wt_->createUniStream();
+    auto* us = wt_->createUniStream().value_or(nullptr);
     if (!us) {
       MOQ_SESSION_ERROR("Failed to get uni control stream");
       onControlStreamFailure();
       return;
     }
-    startControlWriteLoop(us.value());
+    startControlWriteLoop(us);
     // controlReadLoop starts when the peer's uni stream arrives via
     // onNewUniStream -> handlePreSetupUniStream
   } else if (dir_ == MoQControlCodec::Direction::CLIENT) {
     auto cs = wt_->createBidiStream();
-    if (!cs) {
+    auto* controlStream = cs.get_pointer();
+    if (!controlStream) {
       MOQ_SESSION_ERROR("Failed to get control stream");
       onControlStreamFailure();
       return;
     }
-    auto controlStream = cs.value();
-    startControlWriteLoop(controlStream.writeHandle);
+    startControlWriteLoop(controlStream->writeHandle);
 
     proxygen::WebTransport::StreamData streamData{nullptr, false};
     // The loop outlives the call, so it starts without the caller's context.
@@ -3887,7 +3875,7 @@ void MoQSession::start() {
     startDetached(
         cancellationSource_.getToken(),
         controlReadLoop(
-            ReadHandleRef(this, controlStream.readHandle),
+            ReadHandleRef(this, controlStream->readHandle),
             std::move(streamData)));
   }
 }
@@ -3974,7 +3962,7 @@ void MoQSession::requestStreamGoaway(
     return;
   }
 
-  XCHECK_LE(newSessionUri.size(), kMaxGoawayUriLength)
+  MOQ_CHECK(newSessionUri.size() <= kMaxGoawayUriLength)
       << "request-stream GOAWAY newSessionUri must not exceed 8192 bytes";
 
   // Spec draft-18 §10.4: only a server may advertise a new session URI. Clear
@@ -4244,11 +4232,12 @@ folly::coro::Task<void> MoQSession::controlWriteLoop(
       break;
     }
     auto awaitRes = controlStream->awaitWritable();
-    if (!awaitRes) {
+    auto* writable = awaitRes.get_pointer();
+    if (!writable) {
       XLOG(ERR) << "Control stream write error";
       break;
     }
-    co_await std::move(*awaitRes);
+    co_await std::move(*writable);
   }
 }
 
@@ -4348,13 +4337,14 @@ bool MoQSession::negotiateMessageParameters() {
   for (const auto& extension : extensions_) {
     auto result =
         extension->negotiate(version, *localSetupParams_, *peerSetupParams_);
-    if (result.hasError()) {
+    auto* rules = result.get_pointer();
+    if (!rules) {
       XLOG(ERR) << "Extension rejected SETUP err="
                 << folly::to_underlying(result.error()) << " sess=" << this;
       close(result.error());
       return false;
     }
-    for (auto& [key, rule] : result.value()) {
+    for (auto& [key, rule] : *rules) {
       if (Parameters::isKnownParamKey(key, getDraftMajorVersion(version)) ||
           negotiated.count(key) > 0) {
         XLOG(DFATAL) << "Message parameter key already in use, key=" << key
@@ -4392,11 +4382,7 @@ void MoQSession::initPeerMaxRequestID(const Parameters& peerParams) {
 
 void MoQSession::markSetupComplete() {
   setupComplete_ = true;
-  while (!setupWaiters_.empty()) {
-    auto& waiter = setupWaiters_.front();
-    setupWaiters_.pop_front();
-    waiter.baton.signal();
-  }
+  signalAll(setupWaiters_);
 }
 
 folly::coro::Task<Setup> MoQSession::awaitPeerSetup() {
@@ -4431,7 +4417,7 @@ folly::coro::Task<Setup> MoQSession::awaitPeerSetup() {
 }
 
 void MoQSession::onServerSetup(Setup serverSetup) {
-  XCHECK(dir_ == MoQControlCodec::Direction::CLIENT);
+  MOQ_CHECK(dir_ == MoQControlCodec::Direction::CLIENT);
   XLOG(DBG1) << __func__ << " sess=" << this;
 
   // Validate that server MUST NOT send AUTHORITY parameter
@@ -4465,7 +4451,7 @@ void MoQSession::onServerSetup(Setup serverSetup) {
 }
 
 void MoQSession::onClientSetup(Setup clientSetup) {
-  XCHECK(dir_ == MoQControlCodec::Direction::SERVER);
+  MOQ_CHECK(dir_ == MoQControlCodec::Direction::SERVER);
   XLOG(DBG1) << __func__ << " sess=" << this;
   inClientSetup_ = true;
   // Request streams wait for SETUP and resume on the executor, so this
@@ -4896,7 +4882,7 @@ void MoQSession::cleanupUnansweredRequest(
       if (aliasIt != reqIdToTrackAlias_.end()) {
         removeSubscriptionState(aliasIt->second, requestID);
       }
-      // TODO: bufferedSubgroups_ cleanup not required - batons will timeout
+      // TODO: aliasWaiters_ cleanup not required - batons will timeout
       // but we should clear them proactively
       break;
     }
@@ -4935,11 +4921,12 @@ MoQSession::SendRequestResult MoQSession::sendRequest(
               proxygen::WebTransport::ErrorCode::SESSION_TERMINATED,
               "closed session"});
     }
-    auto bidiStream = wt_->createBidiStream();
+    auto bidiRes = wt_->createBidiStream();
+    auto* bidiStream = bidiRes.get_pointer();
     if (!bidiStream) {
       MOQ_SESSION_ERROR("Failed to create bidi stream");
       return folly::makeUnexpected(
-          SendRequestError{bidiStream.error(), "Failed to create bidi stream"});
+          SendRequestError{bidiRes.error(), "Failed to create bidi stream"});
     }
     auto writer = makeStreamWriter(bidiStream->writeHandle->getID());
     folly::IOBufQueue writeBuf{folly::IOBufQueue::cacheChainLength()};
@@ -5113,8 +5100,8 @@ bool MoQSession::registerUpdateFill(
   if (!callback) {
     return false;
   }
-  auto consumer = callback->beginFill(updateID);
-  if (!consumer || !consumer.value()) {
+  auto consumer = callback->beginFill(updateID).value_or(nullptr);
+  if (!consumer) {
     XLOG(DBG1) << "Update fill refused by consumer id=" << updateID
                << " sess=" << this;
     return false;
@@ -5122,7 +5109,7 @@ bool MoQSession::registerUpdateFill(
   registerFillReceiveState(
       subState->fullTrackName(),
       updateID,
-      std::move(consumer.value()),
+      std::move(consumer),
       fill.groupOrder.value_or(GroupOrder::OldestFirst),
       subscribeID);
   return true;
@@ -5140,8 +5127,8 @@ MoQSession::beginFillReceiveState(RequestID requestID) {
   if (!callback) {
     return nullptr;
   }
-  auto consumer = callback->beginFill(requestID);
-  if (!consumer || !consumer.value()) {
+  auto consumer = callback->beginFill(requestID).value_or(nullptr);
+  if (!consumer) {
     XLOG(DBG1) << "Fill refused by consumer id=" << requestID
                << " sess=" << this;
     return nullptr;
@@ -5149,7 +5136,7 @@ MoQSession::beginFillReceiveState(RequestID requestID) {
   return registerFillReceiveState(
       subState->fullTrackName(),
       requestID,
-      std::move(consumer.value()),
+      std::move(consumer),
       subState->getFillGroupOrder(),
       requestID);
 }
@@ -5299,13 +5286,14 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
     beginOptions.includeExtensions = options.hasExtensions;
     auto res = callback->beginSubgroup(
         group, subgroup, effectivePriority, beginOptions);
-    if (res.hasError()) {
+    auto* consumer = res.get_pointer();
+    if (!consumer) {
       // The publisher counted the stream when it opened it.
       subscribeState_->setCurrentStreamId(currentStreamId_);
       subscribeState_->onSubgroup();
       return MoQCodec::ParseResult::ERROR_TERMINATE;
     }
-    subgroupCallback_ = *res;
+    subgroupCallback_ = std::move(*consumer);
 
     subscribeState_->setCurrentStreamId(currentStreamId_);
     subscribeState_->onSubgroup();
@@ -5402,10 +5390,11 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
         &FetchConsumer::objectPayload,
         std::move(payload),
         finStream);
-    if (!res) {
+    auto* status = res.get_pointer();
+    if (!status) {
       return toParseResult(res);
     }
-    if (objectComplete != (res.value() == ObjectPublishStatus::DONE)) {
+    if (objectComplete != (*status == ObjectPublishStatus::DONE)) {
       XLOG(ERR) << "objectPayload status does not match the stream framing,"
                 << " objectComplete=" << objectComplete
                 << " stream=" << currentStreamId_;
@@ -5529,11 +5518,12 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
       return folly::makeSemiFuture<uint64_t>(folly::OperationCancelled());
     }
     auto awaitRes = fetchConsumer->awaitReadyToConsume();
-    if (awaitRes.hasError()) {
+    auto* readyToConsume = awaitRes.get_pointer();
+    if (!readyToConsume) {
       return folly::makeSemiFuture<uint64_t>(
           std::runtime_error(awaitRes.error().describe()));
     }
-    return std::move(awaitRes.value());
+    return std::move(*readyToConsume);
   }
 
  private:
@@ -5751,8 +5741,7 @@ folly::coro::Task<void> MoQSession::dataStreamReadLoop(
           }
           auto awaitRes = co_await co_awaitTry(
               folly::coro::co_withCancellation(
-                  mergedToken,
-                  cancellableWait(dcb.getFetchBlockedTask(), exec_.get())));
+                  mergedToken, cancellableWait(dcb.getFetchBlockedTask())));
           if (fetchState) {
             fetchState->resumeStallTimeout();
           }
@@ -5771,10 +5760,9 @@ folly::coro::Task<void> MoQSession::dataStreamReadLoop(
         } else {
           XLOG(DBG4) << "Parser returned BLOCKED, waiting for signal id=" << id;
           // Heap allocated so that a stream that does not block only costs the
-          // frame a pointer.  The destructor unlinks it however this loop
-          // exits.
-          auto waiter = std::make_unique<AliasWaiter>(*this, deferredAlias);
-          bufferedSubgroups_[deferredAlias].push_back(*waiter);
+          // frame a pointer.  It leaves the list however this loop exits.
+          auto waiter = std::make_unique<AliasWaiter>(deferredAlias);
+          aliasWaiters_.push_back(*waiter);
           RequestDeadline deadline(
               mergedToken, moqSettings_.unknownAliasTimeout);
           auto waitRes = co_await co_awaitTry(
@@ -5979,8 +5967,10 @@ folly::coro::Task<void> MoQSession::handleSubscribe(
   if (cancelled || pubTracks_.find(requestID) == pubTracks_.end() ||
       pubTracks_.find(requestID)->second.get() != trackPublisher.get()) {
     // The subscriber cancelled before this handle was installed.
-    if (subscribeResult.hasValue() && subscribeResult->hasValue()) {
-      subscribeResult->value()->unsubscribe();
+    if (subscribeResult.hasValue()) {
+      if (auto* handle = subscribeResult->get_pointer()) {
+        (*handle)->unsubscribe();
+      }
     }
     if (!cancelled) {
       failJoiningDependencies(requestID);
@@ -5997,14 +5987,15 @@ folly::coro::Task<void> MoQSession::handleSubscribe(
         *replyContext);
     co_return;
   }
-  if (subscribeResult->hasError()) {
+  auto* handle = subscribeResult->get_pointer();
+  if (!handle) {
     XLOG(DBG1) << "Application subscribe error err="
                << subscribeResult->error().reasonPhrase;
     auto subErr = std::move(subscribeResult->error());
     subErr.requestID = requestID; // In case app got it wrong
     subscribeError(subErr, *replyContext);
   } else {
-    auto subHandle = std::move(subscribeResult->value());
+    auto subHandle = std::move(*handle);
     auto subOk = subHandle->subscribeOk();
     subOk.requestID = requestID;
 
@@ -6073,8 +6064,7 @@ MoQSession::openFillStream(
   fillPublisher->initialize();
   auto streamPublisher = fillPublisher->getStreamPublisher();
   if (!streamPublisher) {
-    return folly::makeUnexpected(
-        MoQPublishError(MoQPublishError::API_ERROR, "Fill stream failed"));
+    return publishFailure(MoQPublishError::API_ERROR, "Fill stream failed");
   }
   fillPublisher->setFillOwner(trackPublisher);
   trackPublisher->addFill(fillPublisher);
@@ -6465,39 +6455,20 @@ void MoQSession::deliverBufferedData(TrackAlias trackAlias) {
     onDatagrams(std::move(datagrams));
   }
 
-  auto subgroupsIt = bufferedSubgroups_.find(trackAlias);
-  if (subgroupsIt != bufferedSubgroups_.end()) {
-    // Detach the whole list before signaling anything.
-    auto ready = std::move(subgroupsIt->second);
-    bufferedSubgroups_.erase(subgroupsIt);
-    XLOG(DBG4) << "Signaling " << ready.size()
-               << " waiters for alias=" << trackAlias;
-    while (!ready.empty()) {
-      ready.front().deliver();
+  // Detach every waiter for this alias before signaling any; a signal can
+  // resume a waiter inline.
+  AliasWaiterList ready;
+  for (auto it = aliasWaiters_.begin(); it != aliasWaiters_.end();) {
+    auto& waiter = *it++;
+    if (waiter.alias == trackAlias) {
+      waiter.hook.unlink();
+      ready.push_back(waiter);
     }
   }
-}
-
-MoQSession::AliasWaiter::~AliasWaiter() {
-  if (hook.is_linked()) {
-    // Unlink first; prune erases the entry only once the list is empty.
-    hook.unlink();
-    session_.pruneBufferedSubgroups(alias_);
-  }
-}
-
-// Leave the list before signaling; the signal can resume a waiter inline.
-void MoQSession::AliasWaiter::deliver() {
-  hook.unlink();
-  baton.signal();
-}
-
-// Erase the alias only once its last waiter unlinks; other streams may still be
-// waiting on the same alias.
-void MoQSession::pruneBufferedSubgroups(TrackAlias alias) {
-  auto it = bufferedSubgroups_.find(alias);
-  if (it != bufferedSubgroups_.end() && it->second.empty()) {
-    bufferedSubgroups_.erase(it);
+  if (!ready.empty()) {
+    XLOG(DBG4) << "Signaling " << ready.size()
+               << " waiters for alias=" << trackAlias;
+    signalAll(ready);
   }
 }
 
@@ -6518,6 +6489,11 @@ class MoQSession::ReceiverSubscriptionHandle
     if (!waitForPublishOk) {
       setRequestUpdateState(RequestUpdateState::READY);
     }
+  }
+
+  // A pending requestUpdate() fails instead of waiting on a dead handle.
+  ~ReceiverSubscriptionHandle() override {
+    cancelAll(readyWaiters_);
   }
 
   std::shared_ptr<const MoQTrackStats> getTrackStats() const override {
@@ -6550,21 +6526,21 @@ class MoQSession::ReceiverSubscriptionHandle
               RequestErrorCode::INTERNAL_ERROR,
               "Session closed"});
     }
-    auto ready = requestUpdatesReady_.poll();
-    if (!ready.has_value()) {
-      ready = co_await folly::coro::co_awaitTry(
+    if (!requestUpdateState_) {
+      TimedBatonWaiter waiter;
+      readyWaiters_.push_back(waiter);
+      auto ready = co_await folly::coro::co_awaitTry(
           folly::coro::co_withCancellation(
-              session->cancellationSource_.getToken(),
-              requestUpdatesReady_.getFuture()));
+              session->cancellationSource_.getToken(), waiter.baton.wait()));
+      if (ready.hasException()) {
+        co_return folly::makeUnexpected(
+            RequestError{
+                requestUpdate.requestID,
+                RequestErrorCode::INTERNAL_ERROR,
+                "Session closed"});
+      }
     }
-    if (ready->hasException()) {
-      co_return folly::makeUnexpected(
-          RequestError{
-              requestUpdate.requestID,
-              RequestErrorCode::INTERNAL_ERROR,
-              "Session closed"});
-    }
-    if (ready->value() == RequestUpdateState::REJECTED) {
+    if (requestUpdateState_ == RequestUpdateState::REJECTED) {
       co_return folly::makeUnexpected(
           RequestError{
               requestUpdate.requestID,
@@ -6649,15 +6625,18 @@ class MoQSession::ReceiverSubscriptionHandle
   enum class RequestUpdateState { READY, REJECTED };
 
   void setRequestUpdateState(RequestUpdateState state) {
-    if (!requestUpdatesReady_.isFulfilled()) {
-      requestUpdatesReady_.setValue(state);
+    if (!requestUpdateState_) {
+      requestUpdateState_ = state;
+      signalAll(readyWaiters_);
     }
   }
 
   TrackAlias trackAlias_;
   std::shared_ptr<MoQSession> session_;
   std::shared_ptr<BidiStreamControl> control_;
-  folly::coro::SharedPromise<RequestUpdateState> requestUpdatesReady_;
+  // Not synchronized: set, read and waited on only on the session's EventBase.
+  std::optional<RequestUpdateState> requestUpdateState_;
+  TimedBatonWaiterList readyWaiters_;
   std::shared_ptr<MoQTrackStats> trackStats_{std::make_shared<MoQTrackStats>()};
 };
 
@@ -6792,14 +6771,15 @@ folly::coro::Task<void> MoQSession::handlePublish(
     auto publishResult =
         subscribeHandler_->publish(std::move(publish), publishHandle);
 
-    if (publishResult.hasError()) {
+    auto* initiatorPtr = publishResult.get_pointer();
+    if (!initiatorPtr) {
       XLOG(DBG1) << "Application publish error err="
                  << publishResult.error().reasonPhrase;
       publishErr.errorCode = publishResult.error().errorCode;
       publishErr.reasonPhrase = publishResult.error().reasonPhrase;
     } else {
       // Extract the initiator and process reply with co_await
-      auto& initiator = publishResult.value();
+      auto& initiator = *initiatorPtr;
       // A ready consumer takes objects before the reply arrives.
       if (initiator.consumerReady &&
           !installPublishReceiveState(
@@ -6822,7 +6802,7 @@ folly::coro::Task<void> MoQSession::handlePublish(
         XLOG(ERR) << "Exception in publish reply ex="
                   << replyResult.exception().what().toStdString();
         publishErr.reasonPhrase = replyResult.exception().what().toStdString();
-      } else if (replyResult->hasError()) {
+      } else if (auto* replyOk = replyResult->get_pointer(); !replyOk) {
         publishErr.errorCode = replyResult->error().errorCode;
         publishErr.reasonPhrase = replyResult->error().reasonPhrase;
       } else {
@@ -6839,7 +6819,7 @@ folly::coro::Task<void> MoQSession::handlePublish(
         }
         // Ensure the PublishOk we send back corresponds to the inbound
         // publish request (requestID), not the republish's requestID.
-        auto pubOk = replyResult->value();
+        auto pubOk = *replyOk;
         pubOk.requestID = requestID;
         publishOk(pubOk, *replyContext);
         publishHandle->publishOkSent();
@@ -7020,39 +7000,29 @@ MoQSession::deferJoiningFetch(
       std::make_unique<JoiningDependencyTimeout>(weak_from_this(), dependency);
   exec_->scheduleTimeout(
       dependency->unseenTimer.get(), moqSettings_.joiningDependencyTimeout);
-  joiningDependencies_[joiningID].push_back(dependency);
+  joiningDependencies_.push_back(std::move(dependency));
   numJoiningDependencies_++;
-  return dependency;
+  return joiningDependencies_.back();
 }
 
 void MoQSession::removeJoiningDependency(
     const std::shared_ptr<JoiningDependency>& dependency) {
   dependency->unseenTimer.reset();
-  auto it = joiningDependencies_.find(dependency->subscriptionID);
+  auto it = std::find(
+      joiningDependencies_.begin(), joiningDependencies_.end(), dependency);
   if (it == joiningDependencies_.end()) {
     return;
   }
-  auto& dependencies = it->second;
-  auto depIt = std::find(dependencies.begin(), dependencies.end(), dependency);
-  if (depIt == dependencies.end()) {
-    return;
-  }
-  dependencies.erase(depIt);
+  joiningDependencies_.erase(it);
   if (!dependency->bound) {
     numJoiningDependencies_--;
-  }
-  if (dependencies.empty()) {
-    joiningDependencies_.erase(it);
   }
 }
 
 void MoQSession::bindJoiningDependencies(RequestID subscriptionID) {
-  auto it = joiningDependencies_.find(subscriptionID);
-  if (it == joiningDependencies_.end()) {
-    return;
-  }
-  for (auto& dependency : it->second) {
-    if (!std::exchange(dependency->bound, true)) {
+  for (auto& dependency : joiningDependencies_) {
+    if (dependency->subscriptionID == subscriptionID &&
+        !std::exchange(dependency->bound, true)) {
       dependency->unseenTimer.reset();
       numJoiningDependencies_--;
     }
@@ -7062,12 +7032,16 @@ void MoQSession::bindJoiningDependencies(RequestID subscriptionID) {
 void MoQSession::resolveJoiningDependencies(
     RequestID subscriptionID,
     const JoiningDependencyResult& result) {
-  auto it = joiningDependencies_.find(subscriptionID);
-  if (it == joiningDependencies_.end()) {
-    return;
+  std::vector<std::shared_ptr<JoiningDependency>> dependencies;
+  auto kept = joiningDependencies_.begin();
+  for (auto& dependency : joiningDependencies_) {
+    if (dependency->subscriptionID == subscriptionID) {
+      dependencies.push_back(std::move(dependency));
+    } else {
+      std::swap(*kept++, dependency);
+    }
   }
-  auto dependencies = std::move(it->second);
-  joiningDependencies_.erase(it);
+  joiningDependencies_.erase(kept, joiningDependencies_.end());
   for (auto& dependency : dependencies) {
     if (!dependency->bound) {
       numJoiningDependencies_--;
@@ -7112,24 +7086,24 @@ folly::SemiFuture<folly::Unit> MoQSession::awaitUniStreamCredit() {
       return credit;
     }
     waitingForUniStreamCredit_ = true;
-    std::move(credit)
-        .via(exec_.get())
-        .thenTry(
-            [weakSelf = weak_from_this()](folly::Try<folly::Unit>&& result) {
-              auto self = weakSelf.lock();
-              if (!self) {
-                return;
-              }
-              self->waitingForUniStreamCredit_ = false;
-              for (auto& waiter :
-                   std::exchange(self->uniStreamCreditWaiters_, {})) {
-                if (result.hasException()) {
-                  waiter.setException(result.exception());
-                } else {
-                  waiter.setValue();
-                }
-              }
-            });
+    // Inline, since the transport can settle this after exec_ is gone.  Waiters
+    // run inside the transport's setValue() and must not call back into it.
+    std::move(credit).toUnsafeFuture().thenTryInline(
+        [weakSelf = weak_from_this()](folly::Try<folly::Unit>&& result) {
+          auto self = weakSelf.lock();
+          if (!self) {
+            return;
+          }
+          self->waitingForUniStreamCredit_ = false;
+          for (auto& waiter :
+               std::exchange(self->uniStreamCreditWaiters_, {})) {
+            if (result.hasException()) {
+              waiter.setException(result.exception());
+            } else {
+              waiter.setValue();
+            }
+          }
+        });
   }
   auto [promise, future] = folly::makePromiseContract<folly::Unit>();
   uniStreamCreditWaiters_.push_back(std::move(promise));
@@ -7144,10 +7118,13 @@ void MoQSession::onFetchImpl(
     Fetch fetch,
     std::shared_ptr<ReplyContext> replyContext) {
   auto [standalone, joining] = fetchType(fetch);
-  auto logStr = (standalone)
-      ? fetch.fullTrackName.describe()
-      : folly::to<std::string>("joining=", joining->joiningRequestID->value);
-  XLOG(DBG1) << __func__ << " (" << logStr << ") sess=" << this;
+  if (standalone) {
+    XLOG(DBG1) << __func__ << " (" << fetch.fullTrackName.describe()
+               << ") sess=" << this;
+  } else {
+    XLOG(DBG1) << __func__ << " (joining=" << joining->joiningRequestID->value
+               << ") sess=" << this;
+  }
   const auto requestID = fetch.requestID;
 
   if (closeSessionIfRequestIDInvalid(requestID, false, true)) {
@@ -7210,10 +7187,11 @@ void MoQSession::onFetchImpl(
   std::shared_ptr<JoiningDependency> dependency;
   if (joining) {
     auto prepared = prepareJoiningFetch(fetch, *joining, *replyContext);
-    if (prepared.hasError()) {
+    auto* preparedDependency = prepared.get_pointer();
+    if (!preparedDependency) {
       return;
     }
-    dependency = std::move(prepared.value());
+    dependency = std::move(*preparedDependency);
   }
   auto fetchPublisher = makeFetchPublisher(
       fetch.fullTrackName, fetch.requestID, fetch.priority, fetch.groupOrder);
@@ -7252,13 +7230,14 @@ folly::coro::Task<void> MoQSession::handleFetch(
       // FETCH_CANCEL or session close already removed the request.
       co_return;
     }
-    if (dependencyResult->hasError()) {
+    auto* trackName = dependencyResult->get_pointer();
+    if (!trackName) {
       auto fetchErr = std::move(dependencyResult->error());
       fetchErr.requestID = requestID;
       failFetch(*fetchPublisher, fetchErr, *replyContext);
       co_return;
     }
-    fetch.fullTrackName = std::move(dependencyResult->value());
+    fetch.fullTrackName = std::move(*trackName);
     fetchPublisher->setFullTrackName(fetch.fullTrackName);
   }
   if (!fetchPublisher->getStreamPublisher() || !publishHandler_) {
@@ -7272,8 +7251,10 @@ folly::coro::Task<void> MoQSession::handleFetch(
       std::move(fetch), fetchPublisher->getStreamPublisher()));
   if (token.isCancellationRequested()) {
     // The fetch was cancelled before this handle was installed.
-    if (fetchResult.hasValue() && fetchResult->hasValue()) {
-      fetchResult->value()->fetchCancel();
+    if (fetchResult.hasValue()) {
+      if (auto* handle = fetchResult->get_pointer()) {
+        (*handle)->fetchCancel();
+      }
     }
     co_return;
   }
@@ -7288,14 +7269,15 @@ folly::coro::Task<void> MoQSession::handleFetch(
         *replyContext);
     co_return;
   }
-  if (fetchResult->hasError()) {
+  auto* handle = fetchResult->get_pointer();
+  if (!handle) {
     XLOG(DBG1) << "Application fetch error err="
                << fetchResult->error().reasonPhrase;
     auto fetchErr = std::move(fetchResult->error());
     fetchErr.requestID = requestID; // In case app got it wrong
     failFetch(*fetchPublisher, fetchErr, *replyContext);
   } else {
-    auto fetchHandle = std::move(fetchResult->value());
+    auto fetchHandle = std::move(*handle);
     auto fetchOkMsg = fetchHandle->fetchOk();
     fetchOkMsg.requestID = requestID;
     if (!sendTrackProperties) {
@@ -7456,14 +7438,15 @@ folly::coro::Task<void> MoQSession::handleTrackStatus(
     retireRequestID(/*signalWriteLoop=*/false);
     co_return;
   }
-  if (trackStatusResult->hasError()) {
+  auto* ok = trackStatusResult->get_pointer();
+  if (!ok) {
     XLOG(DBG1) << "Application track status error err="
                << trackStatusResult->error().reasonPhrase;
     auto trackStatusErr = std::move(trackStatusResult->error());
     trackStatusErr.requestID = trackStatus.requestID;
     trackStatusError(trackStatusErr, *replyContext);
   } else {
-    auto trackStatOk = std::move(trackStatusResult->value());
+    auto trackStatOk = std::move(*ok);
     trackStatOk.requestID = trackStatus.requestID;
     if (!sendTrackProperties) {
       trackStatOk.trackProperties = Extensions{};
@@ -7517,14 +7500,15 @@ void MoQSession::handlePublishOkFromRequestOk(const RequestOk& requestOk) {
     return;
   }
 
-  auto publishOk = requestOk.toPublishOk(majorVersion);
-  if (publishOk.hasError()) {
+  auto res = requestOk.toPublishOk(majorVersion);
+  auto* publishOk = res.get_pointer();
+  if (!publishOk) {
     XLOG(ERR) << "Invalid PUBLISH_OK params in REQUEST_OK reqID="
               << requestOk.requestID << " sess=" << this;
     close(SessionCloseErrorCode::PROTOCOL_VIOLATION);
     return;
   }
-  onPublishOk(std::move(publishOk.value()));
+  onPublishOk(std::move(*publishOk));
 }
 
 bool MoQSession::validateRequestOkTrackProperties(
@@ -7625,14 +7609,15 @@ folly::coro::Task<MoQSession::TrackStatusResult> MoQSession::trackStatus(
                 TrackStatusErrorCode::CANCELLED,
                 "peer closed stream before reply"});
       });
-  if (sendResult.hasError()) {
+  auto* sent = sendResult.get_pointer();
+  if (!sent) {
     co_return folly::makeUnexpected(
         TrackStatusError{
             reqID,
             TrackStatusErrorCode::INTERNAL_ERROR,
             std::move(sendResult.error().reasonPhrase)});
   }
-  auto control = std::move(sendResult.value());
+  auto control = std::move(*sent);
   // No REQUEST_UPDATE channel for TRACK_STATUS — FIN now.
   if (control) {
     control->writeFin();
@@ -7911,7 +7896,8 @@ Subscriber::PublishResult MoQSession::publish(
                 "peer closed stream before reply"},
             ResetStreamErrorCode::CANCELLED);
       });
-  if (sendResult.hasError()) {
+  auto* sent = sendResult.get_pointer();
+  if (!sent) {
     auto sendError = std::move(sendResult.error());
     return folly::makeUnexpected(
         PublishError{
@@ -7949,7 +7935,7 @@ Subscriber::PublishResult MoQSession::publish(
   setPublisherPriorityFromParams(pub.params, pub.extensions, trackPublisher);
 
   // Set reply context so sendPublishDone can write on the correct stream
-  auto& control = sendResult.value();
+  auto& control = *sent;
   trackPublisher->setReplyContext(makeReplyContext(control));
   trackPublisher->setBidiControl(control);
 
@@ -8150,7 +8136,8 @@ folly::coro::Task<Publisher::SubscribeResult> MoQSession::subscribe(
         pd.reasonPhrase = "peer closed stream before reply";
         handlePublishDone(std::move(pd), /*synthesized=*/true);
       });
-  if (sendResult.hasError()) {
+  auto* sent = sendResult.get_pointer();
+  if (!sent) {
     SubscribeError subscribeError = {
         reqID,
         SubscribeErrorCode::INTERNAL_ERROR,
@@ -8159,7 +8146,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoQSession::subscribe(
         subscriberStatsCallback_, onSubscribeError, subscribeError.errorCode);
     co_return folly::makeUnexpected(subscribeError);
   }
-  auto control = std::move(sendResult.value());
+  auto control = std::move(*sent);
   auto trackReceiveState = makeSubscribeTrackReceiveState(
       fullTrackName, reqID, callback, trackAlias, /*publish=*/false);
   trackReceiveState->setBidiControl(control);
@@ -8173,10 +8160,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoQSession::subscribe(
   auto cancelGuard = cancelOnExit(reqID);
   std::shared_ptr<FetchConsumer> fillConsumer;
   if (sub.fill) {
-    auto beginFillResult = callback->beginFill(reqID);
-    if (beginFillResult) {
-      fillConsumer = std::move(beginFillResult.value());
-    }
+    fillConsumer = callback->beginFill(reqID).value_or(nullptr);
   }
   if (fillConsumer && useFillFetch(negotiatedVersion_)) {
     // Register up front: a PUBLISH_DONE can remove the subscription state
@@ -8232,7 +8216,8 @@ folly::coro::Task<Publisher::SubscribeResult> MoQSession::subscribe(
   auto subscribeResult = subscribeResultTry.value();
   XLOG(DBG1) << "Subscribe ready trackReceiveState=" << trackReceiveState
              << " requestID=" << reqID;
-  if (subscribeResult.hasError()) {
+  auto* ok = subscribeResult.get_pointer();
+  if (!ok) {
     endUnopenedFill(reqID);
     MOQ_SUBSCRIBER_STATS(
         subscriberStatsCallback_,
@@ -8243,7 +8228,7 @@ folly::coro::Task<Publisher::SubscribeResult> MoQSession::subscribe(
     MOQ_SUBSCRIBER_STATS(subscriberStatsCallback_, onSubscribeSuccess);
     MOQ_SUBSCRIBER_STATS(subscriberStatsCallback_, onSubscriptionBegin);
     auto handle = std::make_shared<ReceiverSubscriptionHandle>(
-        std::move(subscribeResult.value()),
+        std::move(*ok),
         trackAlias,
         shared_from_this(),
         std::move(control),
@@ -8748,7 +8733,8 @@ folly::coro::Task<Publisher::FetchResult> MoQSession::fetch(
         fetchIt->second->fetchError(
             {id, FetchErrorCode::CANCELLED, "peer closed stream before reply"});
       });
-  if (sendResult.hasError()) {
+  auto* sent = sendResult.get_pointer();
+  if (!sent) {
     FetchError fetchError = {
         reqID,
         FetchErrorCode::INTERNAL_ERROR,
@@ -8757,12 +8743,12 @@ folly::coro::Task<Publisher::FetchResult> MoQSession::fetch(
         subscriberStatsCallback_, onFetchError, fetchError.errorCode);
     co_return folly::makeUnexpected(fetchError);
   }
-  auto control = std::move(sendResult.value());
+  auto control = std::move(*sent);
   auto trackReceiveState = std::make_shared<FetchTrackReceiveState>(
       fullTrackName, reqID, std::move(consumer), fetch.groupOrder);
   trackReceiveState->setBidiControl(control);
   auto fetchTrack = fetches_.try_emplace(reqID, trackReceiveState);
-  XCHECK(fetchTrack.second)
+  MOQ_CHECK(fetchTrack.second)
       << "RequestID already in use id=" << reqID << " sess=" << this;
   pendingRequests_.emplace(
       reqID, PendingRequestState::makeFetch(trackReceiveState));
@@ -8786,7 +8772,8 @@ folly::coro::Task<Publisher::FetchResult> MoQSession::fetch(
   cancelGuard.dismiss();
   XLOG(DBG1) << __func__
              << " fetchReady trackReceiveState=" << trackReceiveState;
-  if (fetchResult.hasError()) {
+  auto* ok = fetchResult.get_pointer();
+  if (!ok) {
     XLOG(ERR) << fetchResult.error().reasonPhrase;
     MOQ_SUBSCRIBER_STATS(
         subscriberStatsCallback_, onFetchError, fetchResult.error().errorCode);
@@ -8794,7 +8781,7 @@ folly::coro::Task<Publisher::FetchResult> MoQSession::fetch(
   } else {
     MOQ_SUBSCRIBER_STATS(subscriberStatsCallback_, onFetchSuccess);
     auto handle = std::make_shared<ReceiverFetchHandle>(
-        std::move(fetchResult.value()), shared_from_this(), std::move(control));
+        std::move(*ok), shared_from_this(), std::move(control));
     handle->setTrackStats(trackReceiveState->trackStats());
     co_return handle;
   }
@@ -9187,7 +9174,7 @@ folly::coro::Task<void> MoQSession::bidiStreamDemuxer(
     co_return;
   }
   if (!setupComplete_ && useUniControlStreams(negotiatedVersion_)) {
-    SetupWaiter waiter;
+    TimedBatonWaiter waiter;
     setupWaiters_.push_back(waiter);
     auto ready = co_await co_awaitTry(
         folly::coro::co_withCancellation(token, waiter.baton.wait()));
@@ -9340,12 +9327,13 @@ void MoQSession::handleDatagram(
   }
   auto res = parser.parseDatagramObjectHeader(
       cursor, DatagramType(type->first), remainingLength);
-  if (res.hasError()) {
+  auto* parsedHeader = res.get_pointer();
+  if (!parsedHeader) {
     XLOG(ERR) << __func__ << " Bad Datagram: Failed to parse object header";
     close(SessionCloseErrorCode::PROTOCOL_VIOLATION);
     return;
   }
-  auto& objHeader = res.value();
+  auto& objHeader = *parsedHeader;
   if (remainingLength != *objHeader.objectHeader.length) {
     XLOG(ERR) << __func__ << " Bad datagram: Length mismatch";
     close(SessionCloseErrorCode::PROTOCOL_VIOLATION);
@@ -9570,64 +9558,66 @@ std::optional<uint64_t> MoQSession::getDeliveryTimeoutIfPresent(
 }
 
 void MoQSession::aliasifyAuthTokens(Parameters& params) {
-  auto authParamKey =
+  const auto authParamKey =
       folly::to_underlying(TrackRequestParamKey::AUTHORIZATION_TOKEN);
+  if (!params.hasParam(authParamKey)) {
+    return;
+  }
 
-  size_t currentPosition = 0;
+  // Draft 18+ disables aliasing entirely (requests travel on independent
+  // bidi streams, breaking the request-order assumption). Bypass the
+  // tokenCache_ branch unconditionally — the send-side cache may still
+  // hold a pre-SETUP default size before negotiation completes.
+  const bool aliasingDisabled =
+      !authTokenCacheEnabled_ || useBidiRequestStreams(negotiatedVersion_);
 
-  while (currentPosition < params.size()) {
-    const auto& param = params.at(currentPosition);
+  // A token can expand into several entries, so rebuild `params` from a copy
+  // that `token` keeps referring into.
+  const Parameters original = params;
+  params.clear();
+  auto append = [&params](Parameter param, std::string wireValue) {
+    param.asString = std::move(wireValue);
+    params.insertParam(std::move(param));
+  };
+  for (const auto& param : original) {
     if (param.key != authParamKey) {
-      ++currentPosition;
+      params.insertParam(param);
       continue;
     }
 
     const auto& token = param.asAuthToken;
-    // Draft 18+ disables aliasing entirely (requests travel on independent
-    // bidi streams, breaking the request-order assumption). Bypass the
-    // tokenCache_ branch unconditionally — the send-side cache may still
-    // hold a pre-SETUP default size before negotiation completes.
-    const bool aliasingDisabled =
-        !authTokenCacheEnabled_ || useBidiRequestStreams(negotiatedVersion_);
     if (!aliasingDisabled && token.alias &&
         token.tokenValue.size() < tokenCache_.maxTokenSize()) {
       auto lookupRes =
           tokenCache_.getAliasForToken(token.tokenType, token.tokenValue);
-      if (lookupRes) {
-        params.modifyString(
-            currentPosition, moqFrameWriter_.encodeUseAlias(*lookupRes));
-        ++currentPosition;
+      if (const auto* alias = lookupRes.get_pointer()) {
+        append(param, moqFrameWriter_.encodeUseAlias(*alias));
         continue;
       }
 
-      auto tokenCopy = token;
-      params.eraseParam(currentPosition);
+      Parameter control;
+      control.key = authParamKey;
       while (!tokenCache_.canRegister(token.tokenType, token.tokenValue)) {
-        auto aliasToEvict = tokenCache_.evictLRU();
-        Parameter p;
-        p.key = authParamKey;
-        p.asString = moqFrameWriter_.encodeDeleteTokenAlias(aliasToEvict);
-        params.insertParam(currentPosition, std::move(p));
-        ++currentPosition;
+        append(
+            control,
+            moqFrameWriter_.encodeDeleteTokenAlias(tokenCache_.evictLRU()));
       }
 
-      auto alias =
-          tokenCache_.registerToken(tokenCopy.tokenType, tokenCopy.tokenValue)
-              .value();
-      Parameter p;
-      p.key = authParamKey;
-      p.asString = moqFrameWriter_.encodeRegisterToken(
-          alias, tokenCopy.tokenType, tokenCopy.tokenValue);
-      params.insertParam(currentPosition, std::move(p));
-      ++currentPosition;
-      continue;
+      auto registered =
+          tokenCache_.registerToken(token.tokenType, token.tokenValue);
+      if (const auto* alias = registered.get_pointer()) {
+        append(
+            control,
+            moqFrameWriter_.encodeRegisterToken(
+                *alias, token.tokenType, token.tokenValue));
+        continue;
+      }
     }
 
-    params.modifyString(
-        currentPosition,
+    append(
+        param,
         moqFrameWriter_.encodeTokenValue(
             token.tokenType, token.tokenValue, negotiatedVersion_));
-    ++currentPosition;
   }
 }
 
@@ -9868,10 +9858,10 @@ void MoQSession::subscribeTracksError(
 std::shared_ptr<MoQSession> MoQSession::getRequestSession() {
   auto reqData =
       folly::RequestContext::get()->getContextData(sessionRequestToken());
-  XCHECK(reqData);
+  MOQ_CHECK(reqData);
   auto sessionData = dynamic_cast<MoQSessionRequestData*>(reqData);
-  XCHECK(sessionData);
-  XCHECK(sessionData->session);
+  MOQ_CHECK(sessionData);
+  MOQ_CHECK(sessionData->session);
   return sessionData->session;
 }
 
@@ -9920,14 +9910,14 @@ void MoQSession::setMoqSettings(MoQSettings settings) {
 }
 
 void MoQSession::addExtension(std::shared_ptr<MoQExtension> extension) {
-  XCHECK(!localSetupParams_) << "addExtension after sendSetup sess=" << this;
+  MOQ_CHECK(!localSetupParams_) << "addExtension after sendSetup sess=" << this;
   extensions_.push_back(std::move(extension));
 }
 
 void SessionScoped::bind(const std::shared_ptr<MoQSession>& session) {
-  XCHECK(session);
+  MOQ_CHECK(session);
   if (bound_) {
-    XCHECK(sessionId_ == session->sessionId())
+    MOQ_CHECK(sessionId_ == session->sessionId())
         << "SessionScoped handler registered on more than one session";
     return;
   }
@@ -9937,7 +9927,7 @@ void SessionScoped::bind(const std::shared_ptr<MoQSession>& session) {
 }
 
 std::shared_ptr<MoQSession> SessionScoped::getSession() const {
-  XCHECK(bound_) << "SessionScoped handler used before it was registered";
+  MOQ_CHECK(bound_) << "SessionScoped handler used before it was registered";
   return session_.lock();
 }
 
@@ -9959,7 +9949,7 @@ void MoQSession::setSubscribeHandler(
 std::shared_ptr<ReplyContext> MoQSession::makeReplyContext(
     std::shared_ptr<BidiStreamControl> control) {
   if (control) {
-    XCHECK(control->writeHandle())
+    MOQ_CHECK(control->writeHandle())
         << "BidiStreamControl handed to makeReplyContext must have a live "
            "write handle";
     return makeBidiReplyContext(std::move(control));

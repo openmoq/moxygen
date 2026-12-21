@@ -130,6 +130,10 @@ int PicoQuicWebTransport::handlePicoEvent(
     size_t length,
     int fin_or_event_int,
     void* /*v_stream_ctx*/) {
+  if (!cnx_) {
+    // The session is closed, and its owner still gets picoquic's events.
+    return 0;
+  }
   auto fin_or_event = static_cast<picoquic_call_back_event_t>(fin_or_event_int);
 
   XLOG(DBG6) << "picoCallback: event=" << fin_or_event
@@ -235,8 +239,11 @@ uint8_t* PicoQuicWebTransport::getDatagramBuffer(
 
 void PicoQuicWebTransport::clearPicoquicCallback() {
   if (cnx_) {
-    // Clear the callback to prevent further callbacks to this object
-    picoquic_set_callback(cnx_, nullptr, nullptr);
+    // An owner that replaced the callback keeps it: picoquic's close event
+    // tells it to free this transport.
+    if (picoquic_get_callback_context(cnx_) == this) {
+      picoquic_set_callback(cnx_, nullptr, nullptr);
+    }
     cnx_ = nullptr;
   }
 }
