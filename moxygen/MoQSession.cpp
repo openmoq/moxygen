@@ -7231,10 +7231,9 @@ folly::coro::Task<void> MoQSession::handleFetch(
     }
     auto* trackName = dependencyResult->get_pointer();
     if (!trackName) {
-      fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
       auto fetchErr = std::move(dependencyResult->error());
       fetchErr.requestID = requestID;
-      fetchError(fetchErr, *replyContext);
+      fetchError(fetchErr, *replyContext, fetchPublisher.get());
       co_return;
     }
     fetch.fullTrackName = std::move(*trackName);
@@ -7244,7 +7243,8 @@ folly::coro::Task<void> MoQSession::handleFetch(
     MOQ_SESSION_ERROR("Fetch Publisher killed");
     fetchError(
         {requestID, FetchErrorCode::INTERNAL_ERROR, "Fetch Failed"},
-        *replyContext);
+        *replyContext,
+        fetchPublisher.get());
     co_return;
   }
   auto fetchResult = co_await co_awaitTry(publishHandler_->fetch(
@@ -7258,17 +7258,6 @@ folly::coro::Task<void> MoQSession::handleFetch(
     }
     co_return;
   }
-  if (fetchResult.hasException() || fetchResult->hasError()) {
-    // We need to call reset() in order to ensure that the
-    // StreamPublisherImpl is destructed, otherwise there could be memory
-    // leaks, since the StreamPublisherImpl and the PublisherImpl hold
-    // references to each other. This doesn't actually reset the stream
-    // unless the user wrote something to it within the fetch handler,
-    // because the stream creation is deferred until the user actually
-    // writes something to a stream.
-    fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-  }
-
   if (fetchResult.hasException()) {
     XLOG(ERR) << "Exception in Publisher callback ex="
               << fetchResult.exception().what();
@@ -7276,7 +7265,8 @@ folly::coro::Task<void> MoQSession::handleFetch(
         {requestID,
          FetchErrorCode::INTERNAL_ERROR,
          fetchResult.exception().what().toStdString()},
-        *replyContext);
+        *replyContext,
+        fetchPublisher.get());
     co_return;
   }
   auto* handle = fetchResult->get_pointer();
@@ -7285,7 +7275,7 @@ folly::coro::Task<void> MoQSession::handleFetch(
                << fetchResult->error().reasonPhrase;
     auto fetchErr = std::move(fetchResult->error());
     fetchErr.requestID = requestID; // In case app got it wrong
-    fetchError(fetchErr, *replyContext);
+    fetchError(fetchErr, *replyContext, fetchPublisher.get());
   } else {
     auto fetchHandle = std::move(*handle);
     auto fetchOkMsg = fetchHandle->fetchOk();
@@ -8810,22 +8800,28 @@ void MoQSession::fetchOk(const FetchOk& fetchOk, ReplyContext& replyContext) {
   replyContext.flush();
 }
 
-void MoQSession::fetchError(const FetchError& fetchErr, ReplyContext& ctx) {
+void MoQSession::fetchError(
+    const FetchError& fetchErr,
+    ReplyContext& ctx,
+    FetchPublisherImpl* fetchPublisher) {
   XLOG(DBG1) << __func__ << " sess=" << this;
   MOQ_PUBLISHER_STATS(
       publisherStatsCallback_, onFetchError, fetchErr.errorCode);
-
-  pubTracks_.erase(fetchErr.requestID);
-  SCOPE_EXIT {
-    checkForCloseOnDrain();
-  };
   auto res = ctx.writer().writeRequestError(
       ctx.writeBuf(), fetchErr, FrameType::FETCH_ERROR);
-  if (!res) {
+  if (res) {
+    ctx.flushFinal();
+  } else {
     MOQ_SESSION_ERROR("writeFetchError failed");
-    return;
   }
-  ctx.flushFinal();
+  if (fetchPublisher) {
+    // Breaks the reference cycle between the publisher and its stream
+    // publisher. Runs after the write, since it can close a draining session,
+    // and before the erase, since it retires the request ID.
+    fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
+  }
+  pubTracks_.erase(fetchErr.requestID);
+  checkForCloseOnDrain();
 }
 
 void MoQSession::cancelLocalRequest(RequestID requestID) {

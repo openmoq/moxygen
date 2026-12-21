@@ -1100,7 +1100,11 @@ class MoQSession : public Subscriber,
       const std::shared_ptr<JoiningDependency>& dependency);
 
   void fetchOk(const FetchOk& fetchOk, ReplyContext& replyContext);
-  void fetchError(const FetchError& fetchError, ReplyContext& replyContext);
+  // Pass the publisher if the FETCH already has one.
+  void fetchError(
+      const FetchError& fetchError,
+      ReplyContext& replyContext,
+      FetchPublisherImpl* fetchPublisher = nullptr);
   void fetchCancel(
       const FetchCancel& fetchCancel,
       const std::shared_ptr<BidiStreamControl>& control = nullptr);
