@@ -571,12 +571,16 @@ class StreamPublisherImpl
       bool endObject = false);
 
   void onStreamComplete(std::optional<ResetStreamErrorCode> resetError);
+  // Resets a stream whose FIN is written but still queued in the transport.
+  void resetAfterFin(ResetStreamErrorCode error);
 
   std::shared_ptr<MoQSession::PublisherImpl> publisher_{nullptr};
   bool streamComplete_{false};
   bool cancelled_{false}; // Reset by the session, not the caller
   std::optional<folly::CancellationCallback> cancelCallback_;
   proxygen::WebTransport::StreamWriteHandle* writeHandle_{nullptr};
+  uint64_t streamId_{0};
+  bool finWritten_{false};
   bool pendingFin_{false};
   // A fill reset while waiting for a stream finishes the reset once granted.
   std::optional<ResetStreamErrorCode> pendingReset_;
@@ -650,6 +654,8 @@ StreamPublisherImpl::StreamPublisherImpl(
                          << folly::to_underlying(errorCode);
               cancelled_ = true;
               this->reset(errorCode);
+            } else if (finWritten_ && publisher_->deliveryTimeoutEnabled()) {
+              resetAfterFin(errorCode);
             }
           });
       deliveryTimeoutActive_ = true;
@@ -736,7 +742,8 @@ void StreamPublisherImpl::setWriteHandle(
   MOQ_CHECK(!writeHandle_);
   MOQ_CHECK(writeHandle);
   writeHandle_ = writeHandle;
-  moqFrameWriter_.bindStream(writeHandle_->getID());
+  streamId_ = writeHandle_->getID();
+  moqFrameWriter_.bindStream(streamId_);
 
   cancelCallback_.emplace(writeHandle_->getCancelToken(), [this] {
     if (writeHandle_) {
@@ -897,6 +904,7 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
         std::exchange(heldObjects_, 0) + (endsDataObject ? 1 : 0));
     if (finStream) {
       moqFrameWriter_.reportStreamFin(MoQFrameObserver::Direction::Sent);
+      finWritten_ = true;
       // The stream is done, so there is nothing left to pace and no write
       // handle to await on.  Report success even if the transport is blocked.
       onStreamComplete(std::nullopt);
@@ -1195,6 +1203,31 @@ void StreamPublisherImpl::reset(ResetStreamErrorCode error) {
     }
   }
   onStreamComplete(error);
+}
+
+void StreamPublisherImpl::resetAfterFin(ResetStreamErrorCode error) {
+  finWritten_ = false;
+  auto* wt = publisher_ ? publisher_->getWebTransport() : nullptr;
+  if (!wt) {
+    return;
+  }
+  // Cancelled byte events can release the last reference.
+  auto self = shared_from_this();
+  deliveryTimer_->cancelAllTimers();
+  auto wireError = toWireResetStreamErrorCode(error, publisher_->getVersion());
+  // Fails once the transport has taken the FIN.
+  if (wt->resetStream(streamId_, wireError).hasError()) {
+    XLOG(DBG4) << "Delivery Timeout after FIN: stream gone id=" << streamId_
+               << " sgp=" << this;
+    return;
+  }
+  XLOG(DBG1) << "Delivery Timeout after FIN: reset id=" << streamId_
+             << " sgp=" << this;
+  MOQ_PUBLISHER_STATS(
+      publisher_->getPublisherStatsCallback(), onSubgroupReset, error);
+  counts().onReset(folly::to_underlying(error));
+  moqFrameWriter_.reportResetStream(
+      MoQFrameObserver::Direction::Sent, wireError);
 }
 
 folly::Expected<folly::SemiFuture<uint64_t>, MoQPublishError>
@@ -1888,6 +1921,10 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   bool shouldApplyDeliveryTimeout(uint64_t timeoutMs) const {
     return timeoutMs > 0 ||
         getDraftMajorVersion(session_->getNegotiatedVersion()) >= 18;
+  }
+
+  bool deliveryTimeoutEnabled() const override {
+    return deliveryTimeoutManager_.getEffectiveTimeout().has_value();
   }
 
   void onPublishOk(const PublishOk& publishOk) {

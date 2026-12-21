@@ -101,6 +101,20 @@ class TestPicoWebTransport : public PicoWebTransportBase {
   std::array<uint8_t, 2048> scratch_{};
 };
 
+class RecordingByteEvents : public proxygen::WebTransport::ByteEventCallback {
+ public:
+  void onByteEvent(quic::StreamId /*id*/, uint64_t offset) noexcept override {
+    acked.push_back(offset);
+  }
+  void onByteEventCanceled(quic::StreamId /*id*/, uint64_t offset) noexcept
+      override {
+    canceled.push_back(offset);
+  }
+
+  std::vector<uint64_t> acked;
+  std::vector<uint64_t> canceled;
+};
+
 } // namespace
 
 class PicoWebTransportBaseTest : public Test {
@@ -319,6 +333,45 @@ TEST_F(PicoWebTransportBaseTest, ResetQueuedMidBurstIsDeliveredImmediately) {
   wt_->pull(busyId);
 
   EXPECT_THAT(wt_->resets, ElementsAre(Pair(doomedId, 42u)));
+}
+
+// A session-level reset while the FIN is still queued drops the data and FIN
+// and cancels their byte events.
+TEST_F(PicoWebTransportBaseTest, SessionResetWithQueuedFinDropsData) {
+  auto* wh = createUni();
+  ASSERT_NE(wh, nullptr);
+  auto id = wh->getID();
+  RecordingByteEvents events;
+  wh->writeStreamData(folly::IOBuf::copyBuffer("hello"), /*fin=*/true, &events);
+
+  EXPECT_TRUE(wt_->resetStream(id, 42).hasValue());
+
+  EXPECT_THAT(wt_->resets, ElementsAre(Pair(id, 42u)));
+  EXPECT_THAT(events.acked, IsEmpty());
+  EXPECT_THAT(events.canceled, Not(IsEmpty()));
+  wt_->pull(id);
+  ASSERT_THAT(wt_->writes, SizeIs(1));
+  EXPECT_EQ(wt_->writes[0].length, 0);
+  EXPECT_FALSE(wt_->writes[0].fin);
+}
+
+// Once picoquic has pulled the FIN, a session-level reset finds no stream and
+// opens none.
+TEST_F(PicoWebTransportBaseTest, SessionResetAfterFinPulledFindsNoStream) {
+  auto* wh = createUni();
+  ASSERT_NE(wh, nullptr);
+  auto id = wh->getID();
+  RecordingByteEvents events;
+  wh->writeStreamData(folly::IOBuf::copyBuffer("hello"), /*fin=*/true, &events);
+  ASSERT_TRUE(wt_->pull(id));
+
+  auto res = wt_->resetStream(id, 42);
+
+  ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error(), proxygen::WebTransport::ErrorCode::INVALID_STREAM_ID);
+  EXPECT_THAT(wt_->resets, IsEmpty());
+  EXPECT_THAT(events.acked, SizeIs(1));
+  EXPECT_THAT(events.canceled, IsEmpty());
 }
 
 TEST_F(PicoWebTransportBaseTest, TransportInfoReportsDefaultPath) {

@@ -505,6 +505,11 @@ class MoQSession : public Subscriber,
       return nullptr;
     }
 
+    // Whether a delivery timer that is already armed still applies.
+    virtual bool deliveryTimeoutEnabled() const {
+      return true;
+    }
+
     std::optional<uint64_t> requestUniStream(
         quic::PriorityQueue::Priority priority,
         UniStreamQueue::Grant grant) {
