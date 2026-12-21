@@ -855,17 +855,6 @@ INSTANTIATE_TEST_SUITE_P(
         VersionParams{{kVersionDraft22}, kVersionDraft22}),
     versionParamsName);
 
-// Before draft 18 a GOAWAY does not stop the receiver's own requests.
-class Draft18GoawayLocalRejectionTest : public GoawayRequestRejectionTest {};
-
-INSTANTIATE_TEST_SUITE_P(
-    Draft18GoawayLocalRejectionTest,
-    Draft18GoawayLocalRejectionTest,
-    testing::Values(
-        VersionParams{{kVersionDraft18}, kVersionDraft18},
-        VersionParams{{kVersionDraft22}, kVersionDraft22}),
-    versionParamsName);
-
 CO_TEST_P_X(GoawayRequestRejectionTest, SentGoawayRejectsInboundSubscribe) {
   co_await expectInboundRequestRejectedAfterGoaway(
       "SUBSCRIBE", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -959,9 +948,7 @@ CO_TEST_P_X(
       });
 }
 
-CO_TEST_P_X(
-    Draft18GoawayLocalRejectionTest,
-    ReceivedGoawayRejectsLocalSubscribe) {
+CO_TEST_P_X(GoawayRequestRejectionTest, ReceivedGoawayRejectsLocalSubscribe) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "SUBSCRIBE", [this]() -> folly::coro::Task<RequestErrorCode> {
         auto result = co_await clientSession_->subscribe(
@@ -974,7 +961,7 @@ CO_TEST_P_X(
       });
 }
 
-CO_TEST_P_X(Draft18GoawayLocalRejectionTest, ReceivedGoawayRejectsLocalFetch) {
+CO_TEST_P_X(GoawayRequestRejectionTest, ReceivedGoawayRejectsLocalFetch) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "FETCH", [this]() -> folly::coro::Task<RequestErrorCode> {
         auto result = co_await clientSession_->fetch(
@@ -987,9 +974,7 @@ CO_TEST_P_X(Draft18GoawayLocalRejectionTest, ReceivedGoawayRejectsLocalFetch) {
       });
 }
 
-CO_TEST_P_X(
-    Draft18GoawayLocalRejectionTest,
-    ReceivedGoawayRejectsLocalPublish) {
+CO_TEST_P_X(GoawayRequestRejectionTest, ReceivedGoawayRejectsLocalPublish) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "PUBLISH", [this]() -> folly::coro::Task<RequestErrorCode> {
         PublishRequest pub{
@@ -1010,9 +995,7 @@ CO_TEST_P_X(
       });
 }
 
-CO_TEST_P_X(
-    Draft18GoawayLocalRejectionTest,
-    ReceivedGoawayRejectsLocalTrackStatus) {
+CO_TEST_P_X(GoawayRequestRejectionTest, ReceivedGoawayRejectsLocalTrackStatus) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "TRACK_STATUS", [this]() -> folly::coro::Task<RequestErrorCode> {
         auto result = co_await clientSession_->trackStatus(getTrackStatus());
@@ -1025,7 +1008,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayLocalRejectionTest,
+    GoawayRequestRejectionTest,
     ReceivedGoawayRejectsLocalPublishNamespace) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "PUBLISH_NAMESPACE", [this]() -> folly::coro::Task<RequestErrorCode> {
@@ -1040,7 +1023,7 @@ CO_TEST_P_X(
 }
 
 CO_TEST_P_X(
-    Draft18GoawayLocalRejectionTest,
+    GoawayRequestRejectionTest,
     ReceivedGoawayRejectsLocalSubscribeNamespace) {
   co_await expectLocalRequestRejectedAfterGoaway(
       "SUBSCRIBE_NAMESPACE", [this]() -> folly::coro::Task<RequestErrorCode> {

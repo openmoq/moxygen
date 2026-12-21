@@ -1282,7 +1282,6 @@ class MoQSession : public Subscriber,
   // After a GOAWAY in either direction. A REQUEST_UPDATE is not a new request.
   bool shouldRejectNewPeerRequestDueToGoaway() const;
   RequestErrorCode goawayRequestErrorCode() const;
-  bool shouldFailNewLocalRequestDueToGoaway() const;
   // The error for a new local request that must not start: the session is
   // closed, draining, or got a GOAWAY.
   std::optional<RequestError> refuseNewLocalRequest() const;

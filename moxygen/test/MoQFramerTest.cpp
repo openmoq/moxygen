@@ -2293,7 +2293,7 @@ TEST_P(MoQFramerTest, ParseTrackStatusOk) {
   }
   EXPECT_EQ(parseResult->largest->group, 19);
   EXPECT_EQ(parseResult->largest->object, 77);
-  // No supported draft allows EXPIRES in TRACK_STATUS_OK.
+  // The supported drafts do not allow EXPIRES in TRACK_STATUS_OK.
   EXPECT_EQ(parseResult->expires, std::chrono::milliseconds(0));
   EXPECT_TRUE(
       std::none_of(
@@ -2339,7 +2339,8 @@ TEST_P(MoQFramerTest, RequestOkExpiresFollowsTheDraft) {
   }
 }
 
-// No supported draft allows EXPIRES in FETCH_OK, and a peer would reject it.
+// The supported drafts do not allow EXPIRES in FETCH_OK, and a peer would
+// reject it.
 TEST_P(MoQFramerTest, FetchOkDropsExpires) {
   FetchOk plain;
   plain.requestID = RequestID(7);

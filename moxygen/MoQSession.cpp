@@ -4153,19 +4153,18 @@ void MoQSession::onDrainTimerExpired(DrainTimeout drainTimeout) {
   if (closed_ || !draining_) {
     return;
   }
-  if (drainFlushing_ && drainTimeout == DrainTimeout::DrainFlush) {
+  if (drainTimeout == DrainTimeout::DrainFlush) {
     XLOG(DBG1) << "Drain timed out waiting for acks sess=" << this;
     close(SessionCloseErrorCode::NO_ERROR);
     return;
   }
-  if (!drainFlushing_ && !hasOpenRequests()) {
-    checkForCloseOnDrain();
-    return;
-  }
-  // Also during the ack wait: the drain did not finish by the GOAWAY timeout.
+  const bool drained = !hasOpenRequests() &&
+      (moqSettings_.drainFlushTimeout.count() == 0 || egressIdle());
   XLOG(DBG1) << "GOAWAY timeout expired sess=" << this
-             << " openRequests=" << hasOpenRequests();
-  close(SessionCloseErrorCode::GOAWAY_TIMEOUT);
+             << " drained=" << drained;
+  close(
+      drained ? SessionCloseErrorCode::NO_ERROR
+              : SessionCloseErrorCode::GOAWAY_TIMEOUT);
 }
 
 bool MoQSession::hasOpenRequests() const {
@@ -9464,24 +9463,13 @@ std::optional<RequestError> MoQSession::refuseNewLocalRequest() const {
         RequestErrorCode::INTERNAL_ERROR,
         "draining/closed session"};
   }
-  if (shouldFailNewLocalRequestDueToGoaway()) {
+  if (receivedGoaway_) {
     return RequestError{
         failedLocalRequestID(),
         RequestErrorCode::GOING_AWAY,
         "Session received GOAWAY"};
   }
   return std::nullopt;
-}
-
-bool MoQSession::shouldFailNewLocalRequestDueToGoaway() const {
-  if (!receivedGoaway_) {
-    return false;
-  }
-  const auto majorVersion = getDraftMajorVersion(negotiatedVersion_);
-  // Draft 22 removed the cutoff Request ID. Drafts 18-21 still use its
-  // presence to confirm receipt of a valid GOAWAY.
-  return majorVersion >= 22 ||
-      (majorVersion >= 18 && receivedGoawayRequestID_.has_value());
 }
 
 void MoQSession::initializeVersionState() {
