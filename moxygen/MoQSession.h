@@ -505,6 +505,15 @@ class MoQSession : public Subscriber,
       return nullptr;
     }
 
+    // Resets a stream after its FIN, also once PUBLISH_DONE has retired this
+    // publisher. Returns false if the transport no longer has the stream.
+    bool resetFinishedStream(uint64_t streamId, ResetStreamErrorCode error);
+
+    // Whether a delivery timer that is already armed still applies.
+    virtual bool deliveryTimeoutEnabled() const {
+      return true;
+    }
+
     std::optional<uint64_t> requestUniStream(
         quic::PriorityQueue::Priority priority,
         UniStreamQueue::Grant grant) {
@@ -631,6 +640,7 @@ class MoQSession : public Subscriber,
 
    protected:
     MoQSession* session_{nullptr};
+    std::weak_ptr<MoQSession> weakSession_; // Outlives session_
     FullTrackName fullTrackName_;
     RequestID requestID_;
     uint8_t subPriority_;

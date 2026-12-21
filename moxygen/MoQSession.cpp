@@ -652,7 +652,7 @@ StreamPublisherImpl::StreamPublisherImpl(
                          << folly::to_underlying(errorCode);
               cancelled_ = true;
               this->reset(errorCode);
-            } else if (finWritten_) {
+            } else if (finWritten_ && publisher_->deliveryTimeoutEnabled()) {
               resetAfterFin(errorCode);
             }
           });
@@ -1209,27 +1209,21 @@ void StreamPublisherImpl::reset(ResetStreamErrorCode error) {
 
 void StreamPublisherImpl::resetAfterFin(ResetStreamErrorCode error) {
   finWritten_ = false;
-  auto* wt = publisher_ ? publisher_->getWebTransport() : nullptr;
-  if (!wt) {
-    return;
-  }
   // Cancelled byte events can release the last reference.
   auto self = shared_from_this();
   deliveryTimer_->cancelAllTimers();
-  auto wireError = toWireResetStreamErrorCode(error, publisher_->getVersion());
   // Fails once the transport has taken the FIN.
-  if (wt->resetStream(streamId_, wireError).hasError()) {
+  if (!publisher_->resetFinishedStream(streamId_, error)) {
     XLOG(DBG4) << "Delivery Timeout after FIN: stream gone id=" << streamId_
                << " sgp=" << this;
     return;
   }
   XLOG(DBG1) << "Delivery Timeout after FIN: reset id=" << streamId_
              << " sgp=" << this;
-  MOQ_PUBLISHER_STATS(
-      publisher_->getPublisherStatsCallback(), onSubgroupReset, error);
   counts().onReset(folly::to_underlying(error));
   moqFrameWriter_.reportResetStream(
-      MoQFrameObserver::Direction::Sent, wireError);
+      MoQFrameObserver::Direction::Sent,
+      toWireResetStreamErrorCode(error, publisher_->getVersion()));
 }
 
 folly::Expected<folly::SemiFuture<uint64_t>, MoQPublishError>
@@ -1935,6 +1929,10 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   bool shouldApplyDeliveryTimeout(uint64_t timeoutMs) const {
     return timeoutMs > 0 ||
         getDraftMajorVersion(session_->getNegotiatedVersion()) >= 18;
+  }
+
+  bool deliveryTimeoutEnabled() const override {
+    return deliveryTimeoutManager_.getEffectiveTimeout().has_value();
   }
 
   void onPublishOk(const PublishOk& publishOk) {
@@ -4182,6 +4180,7 @@ MoQSession::PublisherImpl::PublisherImpl(
     uint64_t version,
     uint64_t bytesBufferedThreshold)
     : session_(session),
+      weakSession_(session->weak_from_this()),
       fullTrackName_(std::move(ftn)),
       requestID_(requestID),
       subPriority_(subPriority),
@@ -4192,6 +4191,21 @@ MoQSession::PublisherImpl::PublisherImpl(
 
 MoQSession::PublisherImpl::~PublisherImpl() {
   cancelGoawayResetTimer();
+}
+
+bool MoQSession::PublisherImpl::resetFinishedStream(
+    uint64_t streamId,
+    ResetStreamErrorCode error) {
+  auto session = weakSession_.lock();
+  if (!session || !session->wt_) {
+    return false;
+  }
+  auto wireError = toWireResetStreamErrorCode(error, version_);
+  if (session->wt_->resetStream(streamId, wireError).hasError()) {
+    return false;
+  }
+  MOQ_PUBLISHER_STATS(session->publisherStatsCallback_, onSubgroupReset, error);
+  return true;
 }
 
 void MoQSession::onDrainTimerExpired(DrainTimeout drainTimeout) {

@@ -1563,6 +1563,115 @@ CO_TEST_P_X(MoQSessionTest, DeliveryTimeoutSparesSubgroupDeliveredAfterFin) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
+// The delivery timeout still applies to a queued FIN after PUBLISH_DONE.
+CO_TEST_P_X(MoQSessionTest, DeliveryTimeoutResetsSubgroupAfterPublishDone) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce(
+          [](const PublishRequest& p, auto) { return acceptAllSubgroups(p); });
+  folly::coro::Baton timedOut;
+  EXPECT_CALL(
+      *clientPublisherStatsCallback_,
+      onSubgroupReset(ResetStreamErrorCode::DELIVERY_TIMEOUT))
+      .WillOnce([&](auto) { timedOut.post(); });
+
+  auto result = clientSession_->publish(
+      publishWithDeliveryTimeout(), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto consumer = result.value().consumer;
+  auto reply = co_await std::move(result.value().reply);
+  CO_ASSERT_TRUE(reply.hasValue());
+
+  auto sgp = consumer->beginSubgroup(0, 0, 0).value();
+  auto stream = clientWt_->writeHandles.rbegin()->second;
+  stream->setImmediateDelivery(false);
+  EXPECT_TRUE(sgp->object(
+                     0,
+                     moxygen::test::makeBuf(10),
+                     noExtensions(),
+                     /*finSubgroup=*/true)
+                  .hasValue());
+  EXPECT_TRUE(consumer->publishDone(getTrackEndedPublishDone(reply->requestID))
+                  .hasValue());
+  co_await timedOut;
+
+  EXPECT_EQ(
+      stream->getWriteErr(),
+      toWireResetStreamErrorCode(
+          ResetStreamErrorCode::DELIVERY_TIMEOUT, getServerSelectedVersion()));
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// A REQUEST_UPDATE that turns the delivery timeout off covers a subgroup whose
+// FIN is already queued.
+CO_TEST_P_X(Draft18Test, DeliveryTimeoutTurnedOffSparesSubgroupAfterFin) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  std::shared_ptr<SubscriptionHandle> subscription;
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([&](const PublishRequest& p, auto handle) {
+        subscription = std::move(handle);
+        return acceptAllSubgroups(p);
+      });
+  folly::coro::Baton timedOut;
+  EXPECT_CALL(
+      *clientPublisherStatsCallback_,
+      onSubgroupReset(ResetStreamErrorCode::DELIVERY_TIMEOUT))
+      .WillOnce([&](auto) { timedOut.post(); });
+
+  PublishRequest pub{
+      RequestID(0),
+      FullTrackName{TrackNamespace{{"test"}}, "test-track"},
+      TrackAlias(100),
+      GroupOrder::OldestFirst,
+      AbsoluteLocation{0, 100},
+      true,
+  };
+  auto publishHandle = makePublishHandle();
+  EXPECT_CALL(*publishHandle, requestUpdateCalled(_)).Times(2);
+  EXPECT_CALL(*publishHandle, requestUpdateResult())
+      .Times(2)
+      .WillRepeatedly(testing::Return(
+          folly::Expected<RequestOk, RequestError>(RequestOk{})));
+  auto result = clientSession_->publish(std::move(pub), publishHandle);
+  CO_ASSERT_TRUE(result.hasValue());
+  auto consumer = result.value().consumer;
+  EXPECT_TRUE((co_await std::move(result.value().reply)).hasValue());
+
+  auto timeoutUpdate = [](uint64_t timeoutMs) {
+    RequestUpdate update;
+    update.params.insertParam(Parameter(
+        folly::to_underlying(TrackRequestParamKey::DELIVERY_TIMEOUT),
+        timeoutMs));
+    return update;
+  };
+  auto queueSubgroup = [&](uint64_t group) {
+    auto sgp = consumer->beginSubgroup(group, 0, 0).value();
+    auto stream = clientWt_->writeHandles.rbegin()->second;
+    stream->setImmediateDelivery(false);
+    EXPECT_TRUE(sgp->object(
+                       0,
+                       moxygen::test::makeBuf(10),
+                       noExtensions(),
+                       /*finSubgroup=*/true)
+                    .hasValue());
+    return stream;
+  };
+
+  // With the timeout on, the queued subgroup is reset.
+  auto updated = co_await subscription->requestUpdate(timeoutUpdate(200));
+  CO_ASSERT_TRUE(updated.hasValue());
+  auto timedOutStream = queueSubgroup(0);
+  co_await timedOut;
+  EXPECT_TRUE(timedOutStream->getWriteErr().has_value());
+
+  auto sparedStream = queueSubgroup(1);
+  updated = co_await subscription->requestUpdate(timeoutUpdate(0));
+  CO_ASSERT_TRUE(updated.hasValue());
+  co_await folly::coro::sleep(std::chrono::milliseconds(600));
+  EXPECT_FALSE(sparedStream->getWriteErr().has_value());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
 using PublisherPriorityTest = MoQSessionTest;
 
 INSTANTIATE_TEST_SUITE_P(
