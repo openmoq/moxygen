@@ -3935,13 +3935,11 @@ MoQFrameWriter MoQSession::makeStreamWriter(uint64_t streamID) const {
 
 std::shared_ptr<BidiStreamControl> MoQSession::makeBidiStreamControl(
     proxygen::WebTransport::StreamWriteHandle* writeHandle,
-    bool finIsCancellation,
     MoQFrameWriter writer) {
   return std::make_shared<BidiStreamControl>(
       writeHandle,
       cancellationSource_.getToken(),
       negotiatedVersion_,
-      finIsCancellation,
       egressTracker_,
       std::move(writer));
 }
@@ -4743,7 +4741,6 @@ folly::coro::Task<void> MoQSession::controlReadLoop(
     onIngress(std::move(initialData.data), fin);
   }
 
-  bool exceptionalExit = false;
   bool peerReset = false;
   std::optional<ResetStreamErrorCode> peerTerminationError;
   auto token = co_await folly::coro::co_current_cancellation_token;
@@ -4755,7 +4752,6 @@ folly::coro::Task<void> MoQSession::controlReadLoop(
     if (streamData.hasException()) {
       XLOG(DBG4) << folly::exceptionStr(streamData.exception())
                  << " id=" << streamId << " sess=" << this;
-      exceptionalExit = true;
       auto* wtEx =
           streamData.tryGetExceptionObject<proxygen::WebTransport::Exception>();
       peerReset = wtEx != nullptr;
@@ -4797,13 +4793,16 @@ folly::coro::Task<void> MoQSession::controlReadLoop(
   // suppressed during shutdown — cleanup() delivers the canonical error.
   // STOP_SENDING is handled via BidiStreamControl::writeCancelCb_.
   if (control && !token.isCancellationRequested() &&
-      !cancellationSource_.isCancellationRequested() &&
-      (exceptionalExit || fin)) {
+      !cancellationSource_.isCancellationRequested()) {
     control->setPeerClose(
-        exceptionalExit ? BidiStreamControl::PeerClose::Reset
-                        : BidiStreamControl::PeerClose::Fin);
-    if (exceptionalExit || control->finIsCancellation()) {
+        fin ? BidiStreamControl::PeerClose::Fin
+            : BidiStreamControl::PeerClose::Reset);
+    if (!fin || control->finIsCancellation()) {
       control->firePeerTermination(peerTerminationError);
+    }
+    // A handler closes our half only after a request is parsed.
+    if (!control->requestID()) {
+      control->cancel(ResetStreamErrorCode::CANCELLED);
     }
     // Also reached from the peer-termination callback on STOP_SENDING, where
     // this loop exits under cancellation and skips the block.
@@ -4977,10 +4976,9 @@ MoQSession::SendRequestResult MoQSession::sendRequest(
     egressTracker_->write(
         *bidiStream->writeHandle, writeBuf.move(), /*fin=*/false);
     auto* cb = senderCallback ? senderCallback.get() : this;
-    auto control = makeBidiStreamControl(
-        bidiStream->writeHandle,
-        /*finIsCancellation=*/true,
-        std::move(writer));
+    auto control =
+        makeBidiStreamControl(bidiStream->writeHandle, std::move(writer));
+    control->setFinIsCancellation(true);
     control->setRequestID(requestID);
     auto codec = makeBidiCodec(
         cb,
@@ -9004,7 +9002,10 @@ void MoQSession::onNewBidiStream(
 
   startDetached(
       cancellationSource_.getToken(),
-      bidiStreamDemuxer(std::move(readHandle), bh.writeHandle));
+      bidiStreamDemuxer(
+          std::move(readHandle),
+          makeBidiStreamControl(
+              bh.writeHandle, makeStreamWriter(bh.writeHandle->getID()))));
 }
 
 void MoQSession::replayBufferedUniStreams() {
@@ -9187,11 +9188,24 @@ std::optional<MoQSession::BidiStreamConfig> MoQSession::getBidiStreamConfig(
 
 folly::coro::Task<void> MoQSession::bidiStreamDemuxer(
     ReadHandleRef readHandle,
-    proxygen::WebTransport::StreamWriteHandle* writeHandle) noexcept {
+    std::shared_ptr<BidiStreamControl> control) noexcept {
   co_await folly::coro::co_safe_point;
   auto sessionToken = co_await folly::coro::co_current_cancellation_token;
+  // STOP_SENDING on cancel, or a pending read can wait until session close.
+  std::optional<folly::CancellationCallback> cancelCb;
+  cancelCb.emplace(control->getReadCancelToken(), [&readHandle, &control] {
+    readHandle.stopSending(control->readCancelCode());
+  });
+  readHandle.setStopSendingCode(toWireResetStreamErrorCode(
+      ResetStreamErrorCode::CANCELLED, negotiatedVersion_));
+  // Session close ends the stream itself, and can free the write handle.
+  auto closeStream = folly::makeGuard([&] {
+    if (!sessionToken.isCancellationRequested()) {
+      control->cancel(ResetStreamErrorCode::CANCELLED);
+    }
+  });
   auto streamToken =
-      mergeTokens(readHandle.cancelToken(), writeHandle->getCancelToken());
+      mergeTokens(readHandle.cancelToken(), control->getReadCancelToken());
   auto token = mergeTokens(sessionToken, std::move(streamToken));
   if (token.isCancellationRequested()) {
     co_return;
@@ -9244,6 +9258,9 @@ folly::coro::Task<void> MoQSession::bidiStreamDemuxer(
   }
 
   if (frameType.has_value() && readBuf.chainLength() > 0) {
+    // Each path below hands off the stream or closes the session.
+    closeStream.dismiss();
+    cancelCb.reset();
     // Create StreamData with the accumulated buffer
     proxygen::WebTransport::StreamData accumulatedData{readBuf.move(), fin};
     if (*frameType == FrameType::CLIENT_SETUP ||
@@ -9255,6 +9272,8 @@ folly::coro::Task<void> MoQSession::bidiStreamDemuxer(
         co_return;
       }
       // Process the frame as a CLIENT_SETUP
+      auto* writeHandle = control->writeHandle();
+      control.reset();
       handleClientSetup(
           std::move(readHandle), writeHandle, std::move(accumulatedData));
     } else {
@@ -9265,11 +9284,8 @@ folly::coro::Task<void> MoQSession::bidiStreamDemuxer(
         close(SessionCloseErrorCode::PROTOCOL_VIOLATION);
         co_return;
       }
-      writeHandle->setPriority(controlPriority());
-      auto control = makeBidiStreamControl(
-          writeHandle,
-          config->finIsCancellation,
-          makeStreamWriter(writeHandle->getID()));
+      control->writeHandle()->setPriority(controlPriority());
+      control->setFinIsCancellation(config->finIsCancellation);
       auto cb = std::make_unique<BidiRequestCallback>(
           this, control, std::move(config->onPeerTermination));
       auto* cbPtr = cb.get();

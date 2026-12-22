@@ -15,13 +15,11 @@ BidiStreamControl::BidiStreamControl(
     proxygen::WebTransport::StreamWriteHandle* writeHandle,
     folly::CancellationToken sessionShutdownToken,
     uint64_t negotiatedVersion,
-    bool finIsCancellation,
     std::shared_ptr<EgressAckTracker> egressTracker,
     MoQFrameWriter writer)
     : writeHandle_(writeHandle),
       sessionShutdownToken_(std::move(sessionShutdownToken)),
       negotiatedVersion_(negotiatedVersion),
-      finIsCancellation_(finIsCancellation),
       egressTracker_(std::move(egressTracker)),
       writer_(std::move(writer)) {
   if (writeHandle_) {
