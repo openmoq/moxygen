@@ -4797,6 +4797,10 @@ folly::coro::Task<void> MoQSession::controlReadLoop(
     control->setPeerClose(
         fin ? BidiStreamControl::PeerClose::Fin
             : BidiStreamControl::PeerClose::Reset);
+    // A reset between reads does not report its code.
+    if (!fin && !peerTerminationError) {
+      peerTerminationError = ResetStreamErrorCode::CANCELLED;
+    }
     if (!fin || control->finIsCancellation()) {
       control->firePeerTermination(peerTerminationError);
     }
