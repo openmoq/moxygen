@@ -30,9 +30,14 @@ class DatePublisher : public Publisher,
   explicit DatePublisher(
       Mode mode,
       std::string ns = "moq-date",
-      std::function<std::chrono::system_clock::time_point()> clock = [] {
-        return std::chrono::system_clock::now();
-      });
+      std::function<std::chrono::system_clock::time_point()> clock =
+          [] { return std::chrono::system_clock::now(); },
+      std::chrono::milliseconds interval = std::chrono::seconds(1));
+
+  // The time between objects. A minute is a whole number of intervals.
+  std::chrono::milliseconds interval() const {
+    return interval_;
+  }
 
   folly::coro::Task<PublishRequest> callPublish(
       MoQRelayClient* relayClient,
@@ -97,6 +102,9 @@ class DatePublisher : public Publisher,
   // subscribers.
   folly::coro::Task<void> publishOnce();
 
+  // Publishes ticks first through last of group, in order.
+  void publishTicks(uint64_t group, uint64_t first, uint64_t last);
+
   std::shared_ptr<SubgroupConsumer> publishDate(
       std::shared_ptr<SubgroupConsumer> subgroupPublisher,
       uint64_t group,
@@ -134,6 +142,9 @@ class DatePublisher : public Publisher,
   std::shared_ptr<SubgroupConsumer> subgroupPub_;
   uint64_t currentMinute_{0};
   std::optional<uint64_t> lastSecond_;
+  std::chrono::milliseconds interval_;
+  // Tick t of a minute is object t + 1. Object 0 is the minute.
+  uint64_t ticksPerMinute_;
   // The wall clock that now() reads.
   std::function<std::chrono::system_clock::time_point()> clock_;
 };
