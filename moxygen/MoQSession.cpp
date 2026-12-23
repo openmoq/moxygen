@@ -39,6 +39,7 @@ constexpr uint64_t kMaxGoawayUriLength(8192);
 constexpr std::chrono::milliseconds kMinControlStreamLossGrace{200};
 constexpr std::chrono::milliseconds kMaxControlStreamLossGrace{1000};
 constexpr std::string_view kSessionLevelField = ".session";
+constexpr std::string_view kReservedField = ".";
 
 // Bit allocations for 32-bit order: sub=5, pub=8, group=14, subgroup=5
 constexpr uint32_t kSubPriBits = 5;
@@ -6681,7 +6682,7 @@ void MoQSession::onPublishImpl(
     return;
   }
 
-  if (isSessionLevel(publish.fullTrackName.trackNamespace)) {
+  if (isRefused(publish.fullTrackName.trackNamespace)) {
     publishError(sessionLevelError(publish.requestID), *replyContext);
     return;
   }
@@ -9965,15 +9966,22 @@ bool MoQSession::isSessionLevel(const TrackNamespace& ns) const {
       ns[0] == kSessionLevelField;
 }
 
+bool MoQSession::isReserved(const TrackNamespace& ns) {
+  return !ns.empty() && ns[0] == kReservedField;
+}
+
 RequestError MoQSession::sessionLevelError(RequestID requestID) {
   return RequestError{
       requestID,
       RequestErrorCode::DOES_NOT_EXIST,
-      "unknown session-level track or namespace"};
+      "reserved or unknown session-level track or namespace"};
 }
 
 std::shared_ptr<Publisher> MoQSession::publisherFor(
     const FullTrackName& ftn) const {
+  if (isReserved(ftn.trackNamespace)) {
+    return nullptr;
+  }
   if (!isSessionLevel(ftn.trackNamespace)) {
     return publishHandler_;
   }
@@ -9989,7 +9997,7 @@ std::shared_ptr<Publisher> MoQSession::publisherFor(
 RequestError MoQSession::noPublisherError(
     RequestID requestID,
     const FullTrackName& ftn) const {
-  if (isSessionLevel(ftn.trackNamespace)) {
+  if (isRefused(ftn.trackNamespace)) {
     return sessionLevelError(requestID);
   }
   return RequestError{

@@ -1240,6 +1240,13 @@ class MoQSession : public Subscriber,
 
   // Whether ns is a session-level namespace on this session.
   bool isSessionLevel(const TrackNamespace& ns) const;
+  // Whether ns is under the first field ".", which MOQT reserves. Checked on
+  // every draft.
+  static bool isReserved(const TrackNamespace& ns);
+  // Whether a request for ns that only an application could serve is refused.
+  bool isRefused(const TrackNamespace& ns) const {
+    return isReserved(ns) || isSessionLevel(ns);
+  }
   static RequestError sessionLevelError(RequestID requestID);
 
   // Returns false if nothing was sent, so no reply will arrive.

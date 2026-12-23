@@ -14,6 +14,8 @@ namespace {
 
 const TrackNamespace kSessionNamespace{{".session", "test"}};
 const FullTrackName kSessionTrack{kSessionNamespace, "track"};
+const TrackNamespace kReservedNamespace{{".", "test"}};
+const FullTrackName kReservedTrack{kReservedNamespace, "track"};
 
 } // namespace
 
@@ -132,6 +134,95 @@ CO_TEST_P_X(Draft18Test, SubscribeTracksToASessionLevelPrefixDoesNotExist) {
   auto result = co_await clientSession_->subscribeTracks(request);
   CO_ASSERT_TRUE(result.hasError());
   EXPECT_EQ(result.error().errorCode, SubscribeTracksErrorCode::DOES_NOT_EXIST);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// === The reserved namespace "." ===
+
+CO_TEST_P_X(Draft18Test, SubscribeUnderTheReservedFieldDoesNotExist) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, subscribe(_, _)).Times(0);
+  auto result = co_await clientSession_->subscribe(
+      getSubscribe(kReservedTrack), subscribeCallback_);
+  CO_ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(result.error().errorCode, SubscribeErrorCode::DOES_NOT_EXIST);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(Draft18Test, FetchUnderTheReservedFieldDoesNotExist) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, fetch(_, _)).Times(0);
+  auto fetch = getFetch({0, 0}, {1, 0});
+  fetch.fullTrackName = kReservedTrack;
+  auto result = co_await clientSession_->fetch(fetch, fetchCallback_);
+  CO_ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(result.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(Draft18Test, PublishUnderTheReservedFieldDoesNotExist) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  EXPECT_CALL(*serverSubscriber, publish(_, _)).Times(0);
+  PublishRequest publish;
+  publish.fullTrackName = kReservedTrack;
+  auto result =
+      clientSession_->publish(std::move(publish), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto reply = co_await std::move(result->reply);
+  CO_ASSERT_TRUE(reply.hasError());
+  EXPECT_EQ(reply.error().errorCode, PublishErrorCode::DOES_NOT_EXIST);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(Draft18Test, PublishNamespaceUnderTheReservedFieldDoesNotExist) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverSubscriber, publishNamespace(_, _)).Times(0);
+  auto request = getPublishNamespace();
+  request.trackNamespace = kReservedNamespace;
+  auto result = co_await clientSession_->publishNamespace(request);
+  CO_ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(
+      result.error().errorCode, PublishNamespaceErrorCode::DOES_NOT_EXIST);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(Draft18Test, SubscribeNamespaceToTheReservedFieldDoesNotExist) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _)).Times(0);
+  auto request = getSubscribeNamespace();
+  request.trackNamespacePrefix = TrackNamespace{{"."}};
+  auto result = co_await clientSession_->subscribeNamespace(request, nullptr);
+  CO_ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(
+      result.error().errorCode, SubscribeNamespaceErrorCode::DOES_NOT_EXIST);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// A longer first field that starts with "." is an ordinary name.
+CO_TEST_P_X(Draft18Test, AFirstFieldThatOnlyStartsWithADotIsOrdinary) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, subscribe(_, _))
+      .WillOnce([](auto sub, auto) -> TaskSubscribeResult {
+        co_return folly::makeUnexpected(
+            SubscribeError{
+                sub.requestID, SubscribeErrorCode::INTERNAL_ERROR, "seen"});
+      });
+  auto result = co_await clientSession_->subscribe(
+      getSubscribe(FullTrackName{TrackNamespace{{".app", "test"}}, "track"}),
+      subscribeCallback_);
+  CO_ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(result.error().reasonPhrase, "seen");
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// Draft 16 does not have the rule; the session applies it anyway.
+CO_TEST_P_X(PreDraft18Test, SubscribeUnderTheReservedFieldDoesNotExist) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, subscribe(_, _)).Times(0);
+  auto result = co_await clientSession_->subscribe(
+      getSubscribe(kReservedTrack), subscribeCallback_);
+  CO_ASSERT_TRUE(result.hasError());
+  EXPECT_EQ(result.error().errorCode, SubscribeErrorCode::DOES_NOT_EXIST);
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 

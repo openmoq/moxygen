@@ -1050,7 +1050,7 @@ void MoQRelaySession::onPublishNamespaceImpl(
         *replyContext);
     return;
   }
-  if (isSessionLevel(pubNs.trackNamespace)) {
+  if (isRefused(pubNs.trackNamespace)) {
     publishNamespaceError(sessionLevelError(pubNs.requestID), *replyContext);
     return;
   }
@@ -1415,7 +1415,7 @@ void MoQRelaySession::onSubscribeNamespaceImpl(
         std::move(subNsReply));
     return;
   }
-  if (isSessionLevel(sa.trackNamespacePrefix)) {
+  if (isRefused(sa.trackNamespacePrefix)) {
     subscribeNamespaceError(
         sessionLevelError(sa.requestID), std::move(subNsReply));
     return;
@@ -1817,7 +1817,7 @@ void MoQRelaySession::onSubscribeTracksImpl(
         std::move(subTracksReply));
     return;
   }
-  if (isSessionLevel(subTracks.trackNamespacePrefix)) {
+  if (isRefused(subTracks.trackNamespacePrefix)) {
     subscribeTracksError(
         sessionLevelError(subTracks.requestID), std::move(subTracksReply));
     return;
