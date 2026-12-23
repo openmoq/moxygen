@@ -431,7 +431,8 @@ CO_TEST_P_X(Draft22Test, PublishOkMatchingPublishSendsNoUpdate) {
   publish.params.setMajorVersion(22);
   for (auto [key, value] :
        {std::pair{TrackRequestParamKey::SUBSCRIBER_PRIORITY, 64},
-        std::pair{TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT, 3000}}) {
+        std::pair{TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT, 3000},
+        std::pair{TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT, 2000}}) {
     CO_ASSERT_TRUE(
         publish.params
             .insertParam(Parameter(folly::to_underlying(key), uint64_t(value)))
@@ -446,12 +447,17 @@ CO_TEST_P_X(Draft22Test, PublishOkMatchingPublishSendsNoUpdate) {
             .subscriberPriority = 64,
             .filter =
                 LocationFilter::range(kLocationMin, {kLocationMax.group, 0})};
-        EXPECT_TRUE(ok.params
-                        .insertParam(Parameter(
-                            folly::to_underlying(
-                                TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT),
-                            uint64_t(3000)))
-                        .hasValue());
+        // PUBLISH_OK params accept a subgroup timeout on drafts 18 to 21 only.
+        ok.params.setMajorVersion(18);
+        for (auto [key, value] :
+             {std::pair{TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT, 3000},
+              std::pair{
+                  TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT, 2000}}) {
+          EXPECT_TRUE(ok.params
+                          .insertParam(Parameter(
+                              folly::to_underlying(key), uint64_t(value)))
+                          .hasValue());
+        }
         auto accepted = makePublishOkResult(actual);
         accepted->reply =
             folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(

@@ -1459,18 +1459,11 @@ PublishOk unchangedPublishOk(const PublishRequest& publish) {
               publish.params, TrackRequestParamKey::SUBSCRIBER_PRIORITY)
               .value_or(kDefaultPriority)),
       .groupOrder = getGroupOrderParam(publish.params),
-      .filter = LocationFilter::none()};
+      .filter = LocationFilter::none(),
+      .params = publish.params};
   if (const auto* filter = publish.params.getFirstParam(
           folly::to_underlying(TrackRequestParamKey::LOCATION_FILTER))) {
     publishOk.filter = filter->asLocationFilter;
-  }
-  for (auto key :
-       {TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT,
-        TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT}) {
-    if (auto timeout = getFirstIntParam(publish.params, key)) {
-      publishOk.params.insertParam(
-          Parameter(folly::to_underlying(key), *timeout));
-    }
   }
   return publishOk;
 }
