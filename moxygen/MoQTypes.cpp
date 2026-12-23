@@ -575,6 +575,8 @@ constexpr FrameType kFillTimeoutFrames[] = {FrameType::FETCH};
 constexpr FrameType kTrackNamespacePrefixFrames[] = {FrameType::REQUEST_UPDATE};
 
 // v22+ FILL_PARAMETERS (0x23): MAY appear in SUBSCRIBE or REQUEST_UPDATE.
+// TODO: v23 adds SUBSCRIBE_TRACKS and PUBLISH. Sending the PUBLISH opens a fill
+// with the PUBLISH's Request ID (moq-transport#2007).
 constexpr FrameType kFillParametersFrames[] = {
     FrameType::SUBSCRIBE,
     FrameType::REQUEST_UPDATE};
