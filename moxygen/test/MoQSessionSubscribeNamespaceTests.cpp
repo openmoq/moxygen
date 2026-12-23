@@ -6,6 +6,8 @@
 
 #include "moxygen/test/MoQSessionTestCommon.h"
 
+#include <folly/coro/Collect.h>
+
 using namespace moxygen;
 using namespace moxygen::test;
 using testing::_;
@@ -150,6 +152,47 @@ CO_TEST_P_X(MoQSessionTest, SubscribeNamespaceDoneDeliversError) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
+// The transport does not report the code of a reset that arrives between reads.
+// The subscriber's handle still receives a cancel.
+CO_TEST_P_X(MoQSessionTest, ResetBetweenReadsCancelsSubscribeNamespace) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
+      .WillOnce(
+          [](auto subNs,
+             auto) -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+            co_return std::make_shared<MockSubscribeNamespaceHandle>(
+                SubscribeNamespaceOk(
+                    {.requestID = subNs.requestID,
+                     .requestSpecificParams = {}}));
+          });
+  auto clientHandle = std::make_shared<MockNamespacePublishHandle>();
+  auto res = co_await clientSession_->subscribeNamespace(
+      getSubscribeNamespace(), clientHandle);
+  CO_ASSERT_TRUE(res.hasValue());
+  co_await rescheduleN(10);
+
+  EXPECT_CALL(
+      *clientHandle,
+      subscribeNamespaceDone(
+          std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::CANCELLED)));
+  uint64_t streamId = 0;
+  for (const auto& [id, _] : clientWt_->openLocalBidiStreams()) {
+    streamId = std::max(streamId, id);
+  }
+  auto response = clientWt_->readHandles.at(streamId);
+  // The first byte of a NAMESPACE completes the pending read.
+  response->writeStreamData(
+      folly::IOBuf::copyBuffer(
+          std::string(
+              1, static_cast<char>(folly::to_underlying(FrameType::NAMESPACE)))),
+      /*fin=*/false,
+      nullptr);
+  resetBetweenReads(*response, /*code=*/0x77);
+  co_await rescheduleN(10);
+  testing::Mock::VerifyAndClearExpectations(clientHandle.get());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
 CO_TEST_P_X(MoQSessionTest, SessionCloseEndsSubscribeNamespaceConsumer) {
   co_await setupMoQSession();
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
@@ -217,6 +260,35 @@ CO_TEST_P_X(Draft18Test, SubscribeNamespaceDoneFailsPendingRequestUpdate) {
   EXPECT_TRUE(updateResult.hasError());
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
+
+// The publisher clears its handler while answering the first of two
+// SUBSCRIBE_NAMESPACEs. The second gets an error.
+CO_TEST_P_X(MoQSessionTest, SubscribeNamespaceAfterPublishHandlerCleared) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
+      .WillOnce(
+          [this](
+              auto subNs,
+              auto) -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+            serverSession_->setPublishHandler(nullptr);
+            co_return folly::makeUnexpected(
+                SubscribeNamespaceError{
+                    subNs.requestID,
+                    SubscribeNamespaceErrorCode::INTERNAL_ERROR,
+                    "first"});
+          });
+
+  auto second = getSubscribeNamespace();
+  second.trackNamespacePrefix = TrackNamespace{{"other"}};
+  auto [firstRes, secondRes] = co_await folly::coro::collectAll(
+      clientSession_->subscribeNamespace(getSubscribeNamespace(), nullptr),
+      clientSession_->subscribeNamespace(std::move(second), nullptr));
+  EXPECT_TRUE(firstRes.hasError());
+  EXPECT_TRUE(secondRes.hasError());
+  EXPECT_FALSE(serverSession_->isClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
 // Unsubscribing must release the caller's NamespacePublishHandle without
 // waiting for the peer to close its half of the stream.
 CO_TEST_P_X(MoQSessionTest, UnsubscribeNamespaceReleasesPublishHandle) {

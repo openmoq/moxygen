@@ -166,6 +166,12 @@ bool MoQTestPublisher::collidesWithTimestamp(
       kObjectTimestampPropertyType;
 }
 
+uint8_t MoQTestPublisher::priorityForGroup(uint64_t groupNum) const {
+  return priorityMode_ == PriorityMode::Constant
+      ? kMoQTestPublisherPriority
+      : publisherPriorityForGroup(groupNum);
+}
+
 std::shared_ptr<MoQForwarder> MoQTestPublisher::makeForwarder(
     const FullTrackName& ftn,
     uint64_t /*version*/,
@@ -483,7 +489,7 @@ folly::coro::movable_task<void> MoQTestPublisher::sendOneSubgroupPerGroup(
        groupNum <= params.lastGroupInTrack;
        groupNum += params.groupIncrement) {
     auto maybeSubConsumer = callback->beginSubgroup(
-        groupNum, 0, publisherPriorityForGroup(groupNum), subgroupOptions);
+        groupNum, 0, priorityForGroup(groupNum), subgroupOptions);
     auto subConsumer = maybeSubConsumer->get();
 
     // Iterate Through Objects in SubGroup
@@ -550,7 +556,7 @@ folly::coro::movable_task<void> MoQTestPublisher::sendOneSubgroupPerObject(
       auto maybeSubConsumer = callback->beginSubgroup(
           groupNum,
           objectId,
-          publisherPriorityForGroup(groupNum),
+          priorityForGroup(groupNum),
           subgroupOptionsFor(params, objectId, stamped));
       auto subConsumer = maybeSubConsumer->get();
       // Find Object Size
@@ -605,7 +611,7 @@ folly::coro::movable_task<void> MoQTestPublisher::sendTwoSubgroupsPerGroup(
                                  ->beginSubgroup(
                                      groupNum,
                                      0,
-                                     publisherPriorityForGroup(groupNum),
+                                     priorityForGroup(groupNum),
                                      subgroupOptionsFor(params, 0, stamped))
                                  .value());
     } else {
@@ -619,7 +625,7 @@ folly::coro::movable_task<void> MoQTestPublisher::sendTwoSubgroupsPerGroup(
                                  ->beginSubgroup(
                                      groupNum,
                                      1,
-                                     publisherPriorityForGroup(groupNum),
+                                     priorityForGroup(groupNum),
                                      subgroupOptionsFor(params, 1, stamped))
                                  .value());
     } else {
@@ -714,7 +720,7 @@ folly::coro::movable_task<void> MoQTestPublisher::sendDatagram(
       ObjectHeader header;
       header.group = groupNum;
       header.id = objectId;
-      header.priority = publisherPriorityForGroup(groupNum);
+      header.priority = priorityForGroup(groupNum);
 
       // The datagram type byte carries either the end-of-group bit or an object
       // status, never both.  When the track asks for markers the group's last
