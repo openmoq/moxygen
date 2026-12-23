@@ -782,7 +782,7 @@ class MoQSession : public Subscriber,
   // Used to tease apart the control stream from subscribe namespace streams.
   folly::coro::Task<void> bidiStreamDemuxer(
       ReadHandleRef readHandle,
-      proxygen::WebTransport::StreamWriteHandle* writeHandle) noexcept;
+      std::shared_ptr<BidiStreamControl> control) noexcept;
 
   struct BidiStreamConfig {
     std::vector<FrameType> allowedFrames;
@@ -1003,7 +1003,6 @@ class MoQSession : public Subscriber,
 
   std::shared_ptr<BidiStreamControl> makeBidiStreamControl(
       proxygen::WebTransport::StreamWriteHandle* writeHandle,
-      bool finIsCancellation,
       MoQFrameWriter writer);
   // makeReplyContext for a non-null control, without its write-handle check.
   std::shared_ptr<ReplyContext> makeBidiReplyContext(

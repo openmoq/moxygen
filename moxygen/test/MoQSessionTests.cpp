@@ -2187,6 +2187,7 @@ CO_TEST_P_X(MoQBidiSetupGateTest, CancellationIsIsolatedAcrossStreamChurn) {
       co_await folly::coro::co_reschedule_on_current_executor;
     }
     EXPECT_EQ(cancelled.request->stopSendingCount_, 1);
+    EXPECT_EQ(cancelled.response->resetCount_, 1);
     expectUnread(cancelled);
     expectUnread(survivor);
     EXPECT_EQ(dispatched, 0);
@@ -3632,6 +3633,139 @@ CO_TEST_P_X(MoQUniControlTest, BidiRequestStreamFinWithFirstFrame) {
   EXPECT_EQ(peerHandle->readCount_, 1);
   EXPECT_EQ(peerHandle->stopSendingCount_, 0);
   EXPECT_FALSE(serverWt_->isSessionClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The peer cancels a request stream before it has sent a whole request. Each
+// case varies how far the session has read, and must end with both halves
+// closed.
+class EarlyCancelTest : public MoQSessionTest {
+ protected:
+  static constexpr uint32_t kPeerCode = 0x77;
+
+  struct RequestStream {
+    std::shared_ptr<proxygen::test::FakeStreamHandle> request;
+    std::shared_ptr<proxygen::test::FakeStreamHandle> response;
+  };
+
+  folly::coro::Task<void> cancelEarly(
+      std::function<void(RequestStream&)> cancel,
+      std::function<void(const RequestStream&)> expectCodes) {
+    co_await setupMoQSession();
+    for (bool sendFrameType : {false, true}) {
+      for (int turns = 0; turns < 6; ++turns) {
+        SCOPED_TRACE(
+            folly::to<std::string>("type=", sendFrameType, " turns=", turns));
+        auto bidi = clientWt_->createBidiStream();
+        CO_ASSERT_TRUE(bidi.hasValue());
+        const auto streamId = bidi->writeHandle->getID();
+        RequestStream stream{
+            clientWt_->writeHandles.at(streamId),
+            clientWt_->readHandles.at(streamId)};
+        if (sendFrameType) {
+          stream.request->writeStreamData(frameType(), false, nullptr);
+        }
+        co_await rescheduleN(turns);
+        cancel(stream);
+        co_await rescheduleN(10);
+        EXPECT_EQ(stream.response->resetCount_, 1);
+        expectCodes(stream);
+        EXPECT_FALSE(clientWt_->openLocalBidiStreams().contains(streamId));
+        EXPECT_FALSE(serverWt_->isSessionClosed());
+      }
+    }
+    clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+  }
+
+  // The first byte of a request that the negotiated draft allows.
+  std::unique_ptr<folly::IOBuf> frameType() {
+    const auto type = useBidiRequestStreams(getServerSelectedVersion())
+        ? FrameType::FETCH
+        : FrameType::LEGACY_SUBSCRIBE_NAMESPACE;
+    return folly::IOBuf::copyBuffer(
+        std::string(1, static_cast<char>(folly::to_underlying(type))));
+  }
+
+  uint32_t cancelledCode() {
+    return toWireResetStreamErrorCode(
+        ResetStreamErrorCode::CANCELLED, getServerSelectedVersion());
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    EarlyCancelTest,
+    EarlyCancelTest,
+    testing::ValuesIn(getSupportedVersionParams()),
+    versionParamsName);
+
+CO_TEST_P_X(EarlyCancelTest, StopSending) {
+  co_await cancelEarly(
+      [](auto& stream) { stream.response->stopSending(kPeerCode); },
+      [this](const auto& stream) {
+        EXPECT_EQ(stream.response->writeErr_, kPeerCode);
+        EXPECT_EQ(stream.request->stopSendingErr_, cancelledCode());
+      });
+}
+
+CO_TEST_P_X(EarlyCancelTest, ResetStream) {
+  co_await cancelEarly(
+      [](auto& stream) { stream.request->resetStream(kPeerCode); },
+      [this](const auto& stream) {
+        EXPECT_EQ(stream.response->writeErr_, cancelledCode());
+        EXPECT_EQ(stream.request->stopSendingCount_, 0);
+      });
+}
+
+CO_TEST_P_X(EarlyCancelTest, ResetStreamWithoutPendingRead) {
+  co_await setupMoQSession();
+  constexpr uint64_t kStreamId = 400;
+  auto request = std::make_shared<proxygen::test::FakeStreamHandle>(kStreamId);
+  auto response = std::make_shared<proxygen::test::FakeStreamHandle>(kStreamId);
+  static_cast<proxygen::WebTransportHandler&>(*serverSession_)
+      .onNewBidiStream({request.get(), response.get()});
+  request->writeStreamData(frameType(), false, nullptr);
+  co_await rescheduleN(10);
+  // This write completes the read, and the reset arrives before the read loop
+  // resumes.
+  request->writeStreamData(
+      folly::IOBuf::copyBuffer(std::string(1, '\0')), false, nullptr);
+  resetBetweenReads(*request, kPeerCode);
+  co_await rescheduleN(10);
+  EXPECT_EQ(response->resetCount_, 1);
+  EXPECT_EQ(response->writeErr_, cancelledCode());
+  EXPECT_FALSE(serverWt_->isSessionClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+  co_await rescheduleN(10);
+}
+
+CO_TEST_P_X(EarlyCancelTest, FinWithoutRequest) {
+  co_await setupMoQSession();
+  auto bidi = clientWt_->createBidiStream();
+  CO_ASSERT_TRUE(bidi.hasValue());
+  const auto streamId = bidi->writeHandle->getID();
+  auto request = clientWt_->writeHandles.at(streamId);
+  auto response = clientWt_->readHandles.at(streamId);
+  request->writeStreamData(nullptr, /*fin=*/true, nullptr);
+  co_await rescheduleN(10);
+  EXPECT_EQ(response->resetCount_, 1);
+  EXPECT_EQ(response->writeErr_, cancelledCode());
+  EXPECT_EQ(request->stopSendingCount_, 0);
+  EXPECT_FALSE(serverWt_->isSessionClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// A FIN inside a request frame is a parse error, which closes the session.
+CO_TEST_P_X(EarlyCancelTest, FinInsideRequest) {
+  co_await setupMoQSession();
+  auto bidi = clientWt_->createBidiStream();
+  CO_ASSERT_TRUE(bidi.hasValue());
+  auto partial = frameType();
+  // A two-byte length of 5, then one byte of payload.
+  partial->appendToChain(
+      folly::IOBuf::copyBuffer(std::string("\x00\x05\x00", 3)));
+  bidi->writeHandle->writeStreamData(std::move(partial), /*fin=*/true, nullptr);
+  co_await rescheduleN(10);
+  EXPECT_TRUE(serverWt_->isSessionClosed());
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 

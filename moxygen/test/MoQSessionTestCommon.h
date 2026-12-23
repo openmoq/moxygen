@@ -57,6 +57,10 @@ MATCHER_P(HasChainDataLengthOf, n, "") {
   return arg->computeChainDataLength() == uint64_t(n);
 }
 
+// Resets the stream after a read completed and before the reader asks for the
+// next one. WtStreamManager then cancels the read token, and no read fails.
+void resetBetweenReads(proxygen::test::FakeStreamHandle& stream, uint32_t code);
+
 // Helper functions
 std::shared_ptr<MockFetchHandle> makeFetchOkResult(
     const Fetch& fetch,
