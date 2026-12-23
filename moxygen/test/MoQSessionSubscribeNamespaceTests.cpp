@@ -22,7 +22,8 @@ CO_TEST_P_X(MoQSessionTest, SubscribeAndUnsubscribeNamespace) {
       .WillOnce(
           testing::Invoke(
               [&mockSubscribeNamespaceHandle](auto subNs, auto handler)
-                  -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+                  -> folly::coro::movable_task<
+                      Publisher::SubscribeNamespaceResult> {
                 mockSubscribeNamespaceHandle =
                     std::make_shared<MockSubscribeNamespaceHandle>(
                         SubscribeNamespaceOk(
@@ -53,9 +54,9 @@ CO_TEST_P_X(MoQSessionTest, UnsubscribeNamespaceDeliversErrorCode) {
   std::shared_ptr<MockSubscribeNamespaceHandle> serverHandle;
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
-          [&serverHandle](
-              auto subNs,
-              auto) -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+          [&serverHandle](auto subNs, auto)
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverHandle = std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
                     {.requestID = subNs.requestID,
@@ -82,9 +83,9 @@ CO_TEST_P_X(
   std::shared_ptr<MockSubscribeNamespaceHandle> serverHandle;
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
-          [&serverHandle](
-              auto subNs,
-              auto) -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+          [&serverHandle](auto subNs, auto)
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverHandle = std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
                     {.requestID = subNs.requestID,
@@ -196,8 +197,8 @@ CO_TEST_P_X(MoQSessionTest, SessionCloseEndsSubscribeNamespaceConsumer) {
   co_await setupMoQSession();
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
-          [](auto subNs,
-             auto) -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+          [](auto subNs, auto) -> folly::coro::movable_task<
+                                   Publisher::SubscribeNamespaceResult> {
             co_return std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
                     {.requestID = subNs.requestID,
@@ -225,7 +226,8 @@ CO_TEST_P_X(Draft18Test, SubscribeNamespaceDoneFailsPendingRequestUpdate) {
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
           [&](auto subNs, auto publishHandle)
-              -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverPublishHandle = std::move(publishHandle);
             serverHandle = std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
@@ -297,7 +299,8 @@ CO_TEST_P_X(MoQSessionTest, UnsubscribeNamespaceReleasesPublishHandle) {
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
           [&](auto subNs, auto /* handler */)
-              -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverHandle = std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
                     {.requestID = subNs.requestID,
@@ -330,7 +333,8 @@ CO_TEST_P_X(MoQSessionTest, UnsubscribeNamespaceAfterSessionClosed) {
       .WillOnce(
           testing::Invoke(
               [](auto /*subNs*/, auto /*handler*/)
-                  -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+                  -> folly::coro::movable_task<
+                      Publisher::SubscribeNamespaceResult> {
                 co_return std::make_shared<MockSubscribeNamespaceHandle>(
                     SubscribeNamespaceOk(
                         {.requestID = RequestID(0),
@@ -352,7 +356,7 @@ using V16PlusSubscribeNamespaceTest = MoQSessionTest;
 
 // Verifies that after NAMESPACE + NAMESPACE_DONE, a second NAMESPACE
 // can still be sent on the same stream.
-folly::coro::Task<void> verifyNamespaceDoneDoesNotCloseStream(
+folly::coro::movable_task<void> verifyNamespaceDoneDoesNotCloseStream(
     std::shared_ptr<Publisher::NamespacePublishHandle>& serverPublishHandle,
     std::shared_ptr<MockNamespacePublishHandle>& clientNamespacePublishHandle) {
   TrackNamespace ns1{{"bar"}};
@@ -396,7 +400,8 @@ CO_TEST_P_X(V16PlusSubscribeNamespaceTest, NamespaceDoneDoesNotCloseStream) {
           testing::Invoke(
               [&mockSubscribeNamespaceHandle, &serverPublishHandle](
                   auto subNs, auto handler)
-                  -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+                  -> folly::coro::movable_task<
+                      Publisher::SubscribeNamespaceResult> {
                 serverPublishHandle = handler;
                 mockSubscribeNamespaceHandle =
                     std::make_shared<MockSubscribeNamespaceHandle>(
@@ -444,7 +449,8 @@ CO_TEST_P_X(
           testing::Invoke(
               [&mockSubscribeNamespaceHandle, &serverPublishHandle](
                   auto subNs, auto handler)
-                  -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+                  -> folly::coro::movable_task<
+                      Publisher::SubscribeNamespaceResult> {
                 serverPublishHandle = handler;
                 // Send NAMESPACE + NAMESPACE_DONE before returning OK.
                 // These get buffered and flushed when OK is sent.
@@ -560,7 +566,8 @@ CO_TEST_P_X(V16PlusSubscribeNamespaceTest, NamespaceCarriesExtensionParameter) {
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
           [&serverPublishHandle](auto /*subNs*/, auto handler)
-              -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverPublishHandle = handler;
             co_return std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
@@ -601,7 +608,8 @@ CO_TEST_P_X(
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
           [&serverPublishHandle](auto /*subNs*/, auto handler)
-              -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverPublishHandle = handler;
             co_return std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
@@ -657,7 +665,8 @@ CO_TEST_P_X(
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
           [&serverPublishHandle](auto /*subNs*/, auto handler)
-              -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverPublishHandle = handler;
             co_return std::make_shared<MockSubscribeNamespaceHandle>(
                 SubscribeNamespaceOk(
@@ -707,7 +716,8 @@ CO_TEST_P_X(V16SubscribeNamespaceTest, PeerFinUnsubscribesNamespace) {
       .WillOnce(
           testing::Invoke(
               [&mockSubscribeNamespaceHandle](auto /*subAnn*/, auto /*handler*/)
-                  -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+                  -> folly::coro::movable_task<
+                      Publisher::SubscribeNamespaceResult> {
                 mockSubscribeNamespaceHandle =
                     std::make_shared<MockSubscribeNamespaceHandle>(
                         SubscribeNamespaceOk(
@@ -748,7 +758,8 @@ CO_TEST_P_X(MoQSessionTest, SubscribeNamespaceError) {
       .WillOnce(
           testing::Invoke(
               [](auto subNs, auto /*handler*/)
-                  -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+                  -> folly::coro::movable_task<
+                      Publisher::SubscribeNamespaceResult> {
                 SubscribeNamespaceError subNsError{
                     subNs.requestID,
                     SubscribeNamespaceErrorCode::NOT_SUPPORTED,
@@ -781,7 +792,8 @@ CO_TEST_P_X(MoQSessionTest, SubscribeNamespaceCallerCancelledBeforeOk) {
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
           [&](auto subNs, auto /* handler */)
-              -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverSawSubscribeNamespace.post();
             co_await releaseHandler;
             serverHandle = std::make_shared<MockSubscribeNamespaceHandle>(
@@ -837,7 +849,8 @@ CO_TEST_P_X(MoQSessionTest, SubscribeNamespaceCancelledWhileOkQueued) {
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
       .WillOnce(
           [&](auto subNs, auto /* handler */)
-              -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+              -> folly::coro::movable_task<
+                  Publisher::SubscribeNamespaceResult> {
             serverSawSubscribeNamespace.post();
             co_await releaseHandler;
             serverHandle = std::make_shared<MockSubscribeNamespaceHandle>(

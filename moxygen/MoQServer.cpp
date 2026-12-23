@@ -88,6 +88,7 @@ MoQServer::MoQServer(
   params_.transportSettings = options.transportSettings
       ? *options.transportSettings
       : defaultTransportSettings();
+  params_.transportSettings.sendConnectionRefusedOnReject = true;
 
   // UDP socket buffer sizes
   params_.udpSendBufferSize = options.udpSendBufferBytes > 0

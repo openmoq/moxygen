@@ -594,7 +594,8 @@ class InitFetchConsumer : public FetchConsumer {
       Payload payload,
       Extensions extensions,
       bool finFetch,
-      bool forwardingPreferenceIsDatagram) override {
+      bool forwardingPreferenceIsDatagram,
+      std::optional<uint8_t> priority) override {
     prependInit(payload, init_);
     if (describeLanes_) {
       stripLaneExtensions(extensions);
@@ -606,7 +607,8 @@ class InitFetchConsumer : public FetchConsumer {
         std::move(payload),
         std::move(extensions),
         finFetch,
-        forwardingPreferenceIsDatagram);
+        forwardingPreferenceIsDatagram,
+        priority);
   }
   void checkpoint() override {
     downstream_->checkpoint();
@@ -617,7 +619,8 @@ class InitFetchConsumer : public FetchConsumer {
       uint64_t objectID,
       uint64_t length,
       Payload initialPayload,
-      Extensions extensions) override {
+      Extensions extensions,
+      std::optional<uint8_t> priority) override {
     const auto prefixedLength = length + prependInit(initialPayload, init_);
     if (prefixedLength < length) {
       return folly::makeUnexpected(
@@ -634,7 +637,8 @@ class InitFetchConsumer : public FetchConsumer {
         objectID,
         prefixedLength,
         std::move(initialPayload),
-        std::move(extensions));
+        std::move(extensions),
+        priority);
   }
   folly::Expected<ObjectPublishStatus, MoQPublishError> objectPayload(
       Payload payload,
@@ -799,12 +803,13 @@ struct MoQLaneManager::SubscriptionSet
   void reconcile(MoQLaneManager& manager, std::optional<SwitchingSet> lanes);
   void rememberLiveLane(const SwitchingSet& lanes, const LaneInfo& info);
   void notifyCatalogChanged();
-  static folly::coro::Task<ManagedSubscription::SubscribeResult> awaitLane(
+  static folly::coro::movable_task<ManagedSubscription::SubscribeResult>
+  awaitLane(LanePtr lane);
+  static folly::coro::movable_task<InitialLaneResult> awaitInitialLane(
       LanePtr lane);
-  static folly::coro::Task<InitialLaneResult> awaitInitialLane(LanePtr lane);
-  static folly::coro::Task<InitialLaneResult> awaitCatalogChange(
+  static folly::coro::movable_task<InitialLaneResult> awaitCatalogChange(
       CatalogChange changed);
-  static folly::coro::Task<void> startSubscription(
+  static folly::coro::movable_task<void> startSubscription(
       std::weak_ptr<MoQLaneManager> manager,
       std::weak_ptr<SubscriptionSet> set,
       LanePtr lane);
@@ -934,7 +939,7 @@ class MoQLaneManager::VirtualHandle : public Publisher::SubscriptionHandle {
     }
   }
 
-  folly::coro::Task<RequestUpdateResult> requestUpdate(
+  folly::coro::movable_task<RequestUpdateResult> requestUpdate(
       RequestUpdate update) override {
     co_return folly::makeUnexpected(
         RequestError{update.requestID, RequestErrorCode::NOT_SUPPORTED, ""});
@@ -1386,23 +1391,24 @@ void MoQLaneManager::SubscriptionSet::notifyCatalogChanged() {
   changed->setValue();
 }
 
-folly::coro::Task<ManagedSubscription::SubscribeResult>
+folly::coro::movable_task<ManagedSubscription::SubscribeResult>
 MoQLaneManager::SubscriptionSet::awaitLane(LanePtr lane) {
   co_return co_await lane->subscription->subscribe();
 }
 
-folly::coro::Task<MoQLaneManager::SubscriptionSet::InitialLaneResult>
+folly::coro::movable_task<MoQLaneManager::SubscriptionSet::InitialLaneResult>
 MoQLaneManager::SubscriptionSet::awaitInitialLane(LanePtr lane) {
   co_return InitialLaneResult{co_await awaitLane(std::move(lane))};
 }
 
-folly::coro::Task<MoQLaneManager::SubscriptionSet::InitialLaneResult>
+folly::coro::movable_task<MoQLaneManager::SubscriptionSet::InitialLaneResult>
 MoQLaneManager::SubscriptionSet::awaitCatalogChange(CatalogChange changed) {
   co_await changed->getFuture();
   co_return std::nullopt;
 }
 
-folly::coro::Task<void> MoQLaneManager::SubscriptionSet::startSubscription(
+folly::coro::movable_task<void>
+MoQLaneManager::SubscriptionSet::startSubscription(
     std::weak_ptr<MoQLaneManager> manager,
     std::weak_ptr<SubscriptionSet> set,
     LanePtr lane) {
@@ -1609,7 +1615,7 @@ MoQLaneManager::~MoQLaneManager() {
   }
 }
 
-folly::coro::Task<Publisher::SubscribeResult> MoQLaneManager::subscribe(
+folly::coro::movable_task<Publisher::SubscribeResult> MoQLaneManager::subscribe(
     SubscribeRequest request,
     std::shared_ptr<TrackConsumer> client,
     Role role,
@@ -1901,7 +1907,8 @@ folly::coro::Task<Publisher::SubscribeResult> MoQLaneManager::subscribe(
       co_return handle;
     }
     std::vector<SubscriptionSet::LanePtr> waitingLanes;
-    std::vector<folly::coro::Task<SubscriptionSet::InitialLaneResult>> waits;
+    std::vector<folly::coro::movable_task<SubscriptionSet::InitialLaneResult>>
+        waits;
     for (const auto& candidate : candidates.lanes) {
       if (keepInitialLane && candidate.trackName != initial->name) {
         continue;
@@ -2803,7 +2810,7 @@ bool MoQLaneManager::prepareSwitch(
   return false;
 }
 
-folly::coro::Task<Publisher::FetchResult> MoQLaneManager::fetch(
+folly::coro::movable_task<Publisher::FetchResult> MoQLaneManager::fetch(
     Fetch fetch,
     std::shared_ptr<FetchConsumer> client,
     Role role) {

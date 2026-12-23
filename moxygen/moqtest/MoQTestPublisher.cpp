@@ -21,7 +21,7 @@ const std::string kDefaultPublishDoneReason = "Testing";
 // waiting on anything.
 constexpr uint32_t kFetchObjectsPerYield = 32;
 
-folly::coro::Task<MoQTestFetchHandle::RequestUpdateResult>
+folly::coro::movable_task<MoQTestFetchHandle::RequestUpdateResult>
 MoQTestFetchHandle::requestUpdate(RequestUpdate update) {
   XLOG(INFO) << "Received Request Update for Fetch";
   co_return folly::makeUnexpected(
@@ -95,7 +95,8 @@ void MoQTestPublisher::ObjectPacer::stampSendTime(
   }
 }
 
-folly::coro::Task<void> MoQTestPublisher::ObjectPacer::awaitNextObject() {
+folly::coro::movable_task<void>
+MoQTestPublisher::ObjectPacer::awaitNextObject() {
   // Frequency zero means "as fast as the consumer will take them".  Guards the
   // division below as much as it yields.
   if (period_ == std::chrono::nanoseconds::zero()) {
@@ -207,8 +208,8 @@ void MoQTestPublisher::retireTrack(
   tracks_.erase(it);
 }
 
-folly::coro::Task<Publisher::TrackStatusResult> MoQTestPublisher::trackStatus(
-    TrackStatus trackStatus) {
+folly::coro::movable_task<Publisher::TrackStatusResult>
+MoQTestPublisher::trackStatus(TrackStatus trackStatus) {
   XLOG(INFO) << "Received Track Status";
 
   auto res = moxygen::convertTrackNamespaceToMoqTestParam(
@@ -241,7 +242,8 @@ folly::coro::Task<Publisher::TrackStatusResult> MoQTestPublisher::trackStatus(
   co_return ok;
 }
 
-folly::coro::Task<MoQSession::SubscribeResult> MoQTestPublisher::subscribe(
+folly::coro::movable_task<MoQSession::SubscribeResult>
+MoQTestPublisher::subscribe(
     SubscribeRequest sub,
     std::shared_ptr<TrackConsumer> callback) {
   XLOG(INFO) << "Recieved Subscription";
@@ -306,7 +308,7 @@ folly::coro::Task<MoQSession::SubscribeResult> MoQTestPublisher::subscribe(
   co_return subscriber;
 }
 
-folly::coro::Task<void> MoQTestPublisher::runTrack(
+folly::coro::movable_task<void> MoQTestPublisher::runTrack(
     FullTrackName ftn,
     std::shared_ptr<MoQForwarder> forwarder,
     MoQTestParameters params,
@@ -319,7 +321,7 @@ folly::coro::Task<void> MoQTestPublisher::runTrack(
   co_await sendTrackData(params, requestID, forwarder, std::move(timing));
 }
 
-folly::coro::Task<void> MoQTestPublisher::sendTrackData(
+folly::coro::movable_task<void> MoQTestPublisher::sendTrackData(
     MoQTestParameters params,
     RequestID requestID,
     std::shared_ptr<TrackConsumer> callback,
@@ -367,7 +369,8 @@ folly::coro::Task<void> MoQTestPublisher::sendTrackData(
   callback->publishDone(std::move(done));
 }
 
-folly::coro::Task<folly::coro::Task<void>> MoQTestPublisher::startPublishTrack(
+folly::coro::movable_task<folly::coro::movable_task<void>>
+MoQTestPublisher::startPublishTrack(
     const std::shared_ptr<MoQSession>& session,
     FullTrackName ftn,
     MoQTestParameters params,
@@ -443,7 +446,7 @@ folly::coro::Task<folly::coro::Task<void>> MoQTestPublisher::startPublishTrack(
       std::move(timing));
 }
 
-folly::coro::Task<void> MoQTestPublisher::streamPublishedTrack(
+folly::coro::movable_task<void> MoQTestPublisher::streamPublishedTrack(
     std::shared_ptr<PublishedTrack> published,
     std::shared_ptr<MoQForwarder> forwarder,
     MoQTestParameters params,
@@ -463,7 +466,7 @@ folly::coro::Task<void> MoQTestPublisher::streamPublishedTrack(
           params, requestID, std::move(forwarder), std::move(timing)));
 }
 
-folly::coro::Task<void> MoQTestPublisher::publishTrack(
+folly::coro::movable_task<void> MoQTestPublisher::publishTrack(
     const std::shared_ptr<MoQSession>& session,
     FullTrackName ftn,
     MoQTestParameters params,
@@ -473,7 +476,7 @@ folly::coro::Task<void> MoQTestPublisher::publishTrack(
   co_await std::move(streamTask);
 }
 
-folly::coro::Task<void> MoQTestPublisher::sendOneSubgroupPerGroup(
+folly::coro::movable_task<void> MoQTestPublisher::sendOneSubgroupPerGroup(
     MoQTestParameters params,
     std::shared_ptr<TrackConsumer> callback,
     TrackTiming timing) {
@@ -532,7 +535,7 @@ folly::coro::Task<void> MoQTestPublisher::sendOneSubgroupPerGroup(
   }
 }
 
-folly::coro::Task<void> MoQTestPublisher::sendOneSubgroupPerObject(
+folly::coro::movable_task<void> MoQTestPublisher::sendOneSubgroupPerObject(
     MoQTestParameters params,
     std::shared_ptr<TrackConsumer> callback,
     TrackTiming timing) {
@@ -588,7 +591,7 @@ folly::coro::Task<void> MoQTestPublisher::sendOneSubgroupPerObject(
   co_return;
 }
 
-folly::coro::Task<void> MoQTestPublisher::sendTwoSubgroupsPerGroup(
+folly::coro::movable_task<void> MoQTestPublisher::sendTwoSubgroupsPerGroup(
     MoQTestParameters params,
     std::shared_ptr<TrackConsumer> callback,
     TrackTiming timing) {
@@ -688,7 +691,7 @@ folly::coro::Task<void> MoQTestPublisher::sendTwoSubgroupsPerGroup(
   co_return;
 }
 
-folly::coro::Task<void> MoQTestPublisher::sendDatagram(
+folly::coro::movable_task<void> MoQTestPublisher::sendDatagram(
     RequestID requestID,
     MoQTestParameters params,
     std::shared_ptr<TrackConsumer> callback,
@@ -798,7 +801,7 @@ MoQTestPublisher::resolveJoiningFetch(
 }
 
 // Fetch Methods
-folly::coro::Task<MoQSession::FetchResult> MoQTestPublisher::fetch(
+folly::coro::movable_task<MoQSession::FetchResult> MoQTestPublisher::fetch(
     Fetch fetch,
     std::shared_ptr<FetchConsumer> fetchCallback) {
   // Ensure Params are valid according to spec, if not return FetchError
@@ -880,7 +883,7 @@ folly::coro::Task<MoQSession::FetchResult> MoQTestPublisher::fetch(
   co_return std::make_shared<MoQTestFetchHandle>(ok, std::move(cancelSource));
 }
 
-folly::coro::Task<void> MoQTestPublisher::runFetch(
+folly::coro::movable_task<void> MoQTestPublisher::runFetch(
     std::shared_ptr<folly::CancellationSource> cancelSource,
     MoQTestParameters params,
     MoQTestFetchWindow window,
@@ -897,7 +900,7 @@ folly::coro::Task<void> MoQTestPublisher::runFetch(
       params, window, std::move(callback), std::move(timestampInfo));
 }
 
-folly::coro::Task<void> MoQTestPublisher::onFetch(
+folly::coro::movable_task<void> MoQTestPublisher::onFetch(
     MoQTestParameters params,
     MoQTestFetchWindow window,
     std::shared_ptr<FetchConsumer> fetchCallback,
@@ -914,7 +917,7 @@ folly::coro::Task<void> MoQTestPublisher::onFetch(
       params, std::move(fetchCallback), window, std::move(timestampInfo));
 }
 
-folly::coro::Task<void> MoQTestPublisher::fetchObjects(
+folly::coro::movable_task<void> MoQTestPublisher::fetchObjects(
     MoQTestParameters params,
     std::shared_ptr<FetchConsumer> callback,
     MoQTestFetchWindow window,

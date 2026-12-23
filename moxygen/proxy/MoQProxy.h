@@ -8,6 +8,7 @@
 
 #include <folly/CancellationToken.h>
 #include <folly/container/F14Map.h>
+#include <folly/coro/safe/NowTask.h>
 #include <folly/futures/Future.h>
 #include <chrono>
 #include <functional>
@@ -83,11 +84,11 @@ class MoQProxy : public Publisher,
   MoQProxy(MoQProxy&&) = delete;
   MoQProxy& operator=(MoQProxy&&) = delete;
 
-  folly::coro::Task<SubscribeResult> subscribe(
+  folly::coro::movable_task<SubscribeResult> subscribe(
       SubscribeRequest subscribeRequest,
       std::shared_ptr<TrackConsumer> consumer) override;
 
-  folly::coro::Task<FetchResult> fetch(
+  folly::coro::movable_task<FetchResult> fetch(
       Fetch fetch,
       std::shared_ptr<FetchConsumer> consumer) override;
 
@@ -121,7 +122,7 @@ class MoQProxy : public Publisher,
   };
 
   using PublishReplyTask =
-      folly::coro::Task<folly::Expected<PublishOk, PublishError>>;
+      folly::coro::movable_task<folly::Expected<PublishOk, PublishError>>;
   using PublishAttemptResult = folly::Expected<PublishAttempt, RequestError>;
 
   MoQProxy(
@@ -135,28 +136,28 @@ class MoQProxy : public Publisher,
       std::shared_ptr<LateBoundPublishConsumer> consumer,
       SessionId downstreamSessionId);
 
-  folly::coro::Task<FetchResult> forwardStandaloneFetch(
+  folly::coro::movable_task<FetchResult> forwardStandaloneFetch(
       Fetch fetch,
       std::shared_ptr<FetchConsumer> consumer);
 
-  folly::coro::Task<FetchResult> joiningFetch(
+  folly::coro::movable_task<FetchResult> joiningFetch(
       Fetch fetch,
       std::shared_ptr<FetchConsumer> consumer);
 
-  folly::coro::Task<FetchResult> startLocalReplay(
+  folly::coro::now_task<FetchResult> startLocalReplay(
       const std::shared_ptr<MoQProxyTrack>& track,
       RequestID requestID,
       GroupOrder groupOrder,
       MoQReplayPlan plan,
       std::shared_ptr<FetchConsumer> consumer);
 
-  folly::coro::Task<FetchResult> forwardHistoryFetch(
+  folly::coro::movable_task<FetchResult> forwardHistoryFetch(
       std::shared_ptr<MoQProxyTrack> track,
       Fetch fetch,
       MoQProxyTrack::JoiningRange range,
       std::shared_ptr<FetchConsumer> consumer);
 
-  static folly::coro::Task<PublishAttemptResult> publishToUpstream(
+  static folly::coro::movable_task<PublishAttemptResult> publishToUpstream(
       std::shared_ptr<MoQSession> upstreamSession,
       SessionId downstreamSessionId,
       PublishRequest publishRequest,
@@ -168,13 +169,13 @@ class MoQProxy : public Publisher,
       typename Operation,
       typename Cleanup,
       typename... Args>
-  folly::coro::Task<folly::Expected<Result, RequestError>> tryUpstreams(
+  folly::coro::now_task<folly::Expected<Result, RequestError>> tryUpstreams(
       RequestID requestID,
       const FullTrackName& fullTrackName,
       const TrackRequestParameters& params,
       Operation operation,
       Cleanup cleanup,
-      Args... args);
+      const Args&... args);
 
   std::shared_ptr<MoQProxyTrack> getOrCreateTrack(
       const FullTrackName& fullTrackName);

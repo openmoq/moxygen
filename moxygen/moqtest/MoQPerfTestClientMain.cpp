@@ -147,7 +147,7 @@ void writePromFile(
   w.writeFile(path);
 }
 
-folly::coro::Task<void> aggregateStats(
+folly::coro::movable_task<void> aggregateStats(
     const Clients& clients,
     folly::CancellationToken cancelToken,
     std::string metricsOut,

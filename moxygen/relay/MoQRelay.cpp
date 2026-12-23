@@ -52,10 +52,11 @@ namespace moxygen {
 // - subscribe: first forwarding subscriber added (forward=true)
 // - onEmpty: last subscriber left a publish subscription (forward=false)
 // - forwardChanged: forwarding subscriber count changed
-folly::coro::Task<void> MoQRelay::doSubscribeUpdate(
+folly::coro::movable_task<void> MoQRelay::doSubscribeUpdate(
     std::shared_ptr<Publisher::SubscriptionHandle> handle,
     bool forward,
-    MoQForwarder::LargestPromise largest) {
+    MoQForwarder::LargestPromise largest,
+    folly::Function<void(AbsoluteLocation)> onLargest) {
   auto updateRes = co_await handle->requestUpdate(
       {RequestID(0),
        handle->subscribeOk().requestID,
@@ -69,13 +70,16 @@ folly::coro::Task<void> MoQRelay::doSubscribeUpdate(
   for (const auto& param : updateRes->requestSpecificParams) {
     if (param.key ==
         folly::to_underlying(TrackRequestParamKey::LARGEST_OBJECT)) {
+      if (onLargest && param.largestObject) {
+        onLargest(*param.largestObject);
+      }
       largest.complete(param.largestObject);
       break;
     }
   }
 }
 
-folly::coro::Task<void> MoQRelay::doPublishForwardUpdate(
+folly::coro::movable_task<void> MoQRelay::doPublishForwardUpdate(
     std::shared_ptr<Publisher::SubscriptionHandle> handle,
     bool forward) {
   RequestUpdate update;
@@ -88,7 +92,7 @@ folly::coro::Task<void> MoQRelay::doPublishForwardUpdate(
 }
 
 // Sends a REQUEST_UPDATE that carries only the NEW_GROUP_REQUEST parameter.
-folly::coro::Task<void> MoQRelay::doNewGroupRequestUpdate(
+folly::coro::movable_task<void> MoQRelay::doNewGroupRequestUpdate(
     std::shared_ptr<Publisher::SubscriptionHandle> handle,
     uint64_t newGroupRequestValue) {
   XLOG(DBG4) << "Sending NEW_GROUP_REQUEST update: " << newGroupRequestValue;
@@ -177,7 +181,7 @@ bool MoQRelay::hasOverlappingSubscription(
   return hasSessionInSubtree(*node, std::move(session));
 }
 
-folly::coro::Task<Subscriber::PublishNamespaceResult>
+folly::coro::movable_task<Subscriber::PublishNamespaceResult>
 MoQRelay::publishNamespace(
     std::shared_ptr<MoQSession> session,
     PublishNamespace pubNs,
@@ -626,7 +630,7 @@ void MoQRelay::publishBlockedToTracksSubscriber(
   tracksPublishHandle->publishBlocked(suffix, ftn.trackName);
 }
 
-folly::coro::Task<void> MoQRelay::publishToSession(
+folly::coro::movable_task<void> MoQRelay::publishToSession(
     std::shared_ptr<MoQSession> session,
     std::shared_ptr<MoQForwarder> forwarder,
     bool forward,
@@ -704,7 +708,7 @@ class MoQRelay::NamespaceSubscription
     }
   }
 
-  folly::coro::Task<RequestUpdateResult> requestUpdate(
+  folly::coro::movable_task<RequestUpdateResult> requestUpdate(
       RequestUpdate reqUpdate) override {
     if (!relay_ || !session_) {
       co_return folly::makeUnexpected(
@@ -770,7 +774,7 @@ std::shared_ptr<TrackConsumer> MoQRelay::getSubscribeWriteback(
   return std::static_pointer_cast<TrackConsumer>(filterConsumer);
 }
 
-folly::coro::Task<Publisher::SubscribeNamespaceResult>
+folly::coro::movable_task<Publisher::SubscribeNamespaceResult>
 MoQRelay::subscribeNamespace(
     std::shared_ptr<MoQSession> session,
     SubscribeNamespace subNs,
@@ -971,7 +975,7 @@ class MoQRelay::TracksSubscription : public Publisher::SubscribeTracksHandle {
     }
   }
 
-  folly::coro::Task<RequestUpdateResult> requestUpdate(
+  folly::coro::movable_task<RequestUpdateResult> requestUpdate(
       RequestUpdate reqUpdate) override {
     if (!relay_ || !session_) {
       co_return folly::makeUnexpected(
@@ -998,7 +1002,8 @@ class MoQRelay::TracksSubscription : public Publisher::SubscribeTracksHandle {
   TrackNamespace trackNamespacePrefix_;
 };
 
-folly::coro::Task<Publisher::SubscribeTracksResult> MoQRelay::subscribeTracks(
+folly::coro::movable_task<Publisher::SubscribeTracksResult>
+MoQRelay::subscribeTracks(
     std::shared_ptr<MoQSession> session,
     SubscribeTracks subTracks,
     std::shared_ptr<Publisher::TracksPublishHandle> tracksPublishHandle) {
@@ -1451,7 +1456,7 @@ bool MoQRelay::emptyNamespaceAllowed(uint64_t version) {
   return getDraftMajorVersion(version) >= 18;
 }
 
-folly::coro::Task<Publisher::SubscribeResult> MoQRelay::subscribe(
+folly::coro::movable_task<Publisher::SubscribeResult> MoQRelay::subscribe(
     std::shared_ptr<MoQSession> session,
     SubscribeRequest subReq,
     std::shared_ptr<TrackConsumer> consumer) {
@@ -1686,7 +1691,7 @@ void MoQRelay::wakePendingRendezvousUnderNamespace(const TrackNamespace& ns) {
   }
 }
 
-folly::coro::Task<Publisher::SubscribeResult>
+folly::coro::movable_task<Publisher::SubscribeResult>
 MoQRelay::subscribeToExistingRelaySubscription(
     SubscribeRequest subReq,
     std::shared_ptr<TrackConsumer> consumer,
@@ -1706,7 +1711,7 @@ MoQRelay::subscribeToExistingRelaySubscription(
           std::runtime_error("subscription is gone"));
     }
   }
-  auto& forwarder = subscriptionIt->second.forwarder;
+  auto forwarder = subscriptionIt->second.forwarder;
   // Draft 22 accepts a filter entirely before Largest Object. Older drafts
   // refuse it, but only for a subscriber joining an existing subscription.
   // TODO: retire the asymmetry along with the drafts that need it.
@@ -1735,6 +1740,27 @@ MoQRelay::subscribeToExistingRelaySubscription(
   }
   XLOG(DBG4) << "added subscriber for ftn=" << subReq.fullTrackName;
   forwarder->tryProcessNewGroupRequest(subReq.params);
+  // While a resume is pending, the SUBSCRIBE_OK waits for upstream's Largest,
+  // as a resuming REQUEST_UPDATE_OK does.
+  while (subscriber->forwarder) {
+    auto ready = forwarder->joiningLocationReady(*subscriber);
+    if (!ready) {
+      break;
+    }
+    co_await std::move(*ready);
+  }
+  // A PUBLISH_DONE during the wait removes the subscriber.
+  if (!subscriber->forwarder) {
+    co_return folly::makeUnexpected(
+        SubscribeError{
+            subReq.requestID,
+            SubscribeErrorCode::INTERNAL_ERROR,
+            "subscription ended while resuming"});
+  }
+  // The SUBSCRIBE_OK reports where its joining FETCH ends.
+  if (subscriber->joiningLocation) {
+    subscriber->updateLargest(*subscriber->joiningLocation);
+  }
   if (subReq.fill) {
     subscriber->requestFill(
         subReq.requestID, *subReq.fill, subscriber->subscribeOk().largest);
@@ -1742,7 +1768,7 @@ MoQRelay::subscribeToExistingRelaySubscription(
   co_return subscriber;
 }
 
-folly::coro::Task<Publisher::SubscribeResult>
+folly::coro::movable_task<Publisher::SubscribeResult>
 MoQRelay::subscribeToFirstRelaySubscription(
     SubscribeRequest subReq,
     std::shared_ptr<TrackConsumer> consumer,
@@ -1875,7 +1901,7 @@ MoQRelay::subscribeToFirstRelaySubscription(
   co_return subscriber;
 }
 
-folly::coro::Task<Publisher::FetchResult> MoQRelay::fetch(
+folly::coro::movable_task<Publisher::FetchResult> MoQRelay::fetch(
     std::shared_ptr<MoQSession> session,
     Fetch fetch,
     std::shared_ptr<FetchConsumer> consumer) {
@@ -1924,8 +1950,12 @@ folly::coro::Task<Publisher::FetchResult> MoQRelay::fetch(
       }
     }
     if (subscriptionIt->second.promise.isFulfilled()) {
-      auto res = subscriptionIt->second.forwarder->resolveJoiningFetch(
-          session->sessionId(), *joining);
+      auto forwarder = subscriptionIt->second.forwarder;
+      // A pending resume can raise the subscriber's joiningLocation.
+      while (auto ready = forwarder->largestReady()) {
+        co_await std::move(*ready);
+      }
+      auto res = forwarder->resolveJoiningFetch(session->sessionId(), *joining);
       if (res.hasError()) {
         co_return folly::makeUnexpected(res.error());
       }
@@ -1983,7 +2013,7 @@ folly::coro::Task<Publisher::FetchResult> MoQRelay::fetch(
       fetch, std::move(consumer), std::move(upstreamSession));
 }
 
-folly::coro::Task<Publisher::TrackStatusResult> MoQRelay::trackStatus(
+folly::coro::movable_task<Publisher::TrackStatusResult> MoQRelay::trackStatus(
     std::shared_ptr<MoQSession> session,
     TrackStatus trackStatus) {
   XLOG(DBG1) << __func__ << " ftn=" << trackStatus.fullTrackName;
@@ -2098,13 +2128,23 @@ void MoQRelay::forwardChanged(
   XLOG(INFO) << "Updating forward for " << subscriptionIt->first
              << " numForwardingSubs=" << forwarder->numForwardingSubscribers();
 
+  // The cache takes upstream's Largest before waiters resume, so a FETCH for
+  // the paused range is not cut short at the cache's older Largest.
+  auto updateCache =
+      [weakSelf = weak_from_this(),
+       ftn = forwarder->fullTrackName()](AbsoluteLocation upstreamLargest) {
+        if (auto self = weakSelf.lock(); self && self->cache_) {
+          self->cache_->updateLargest(ftn, upstreamLargest);
+        }
+      };
   auto exec = subscription.upstream->getExecutor();
   co_withExecutor(
       exec,
       doSubscribeUpdate(
           subscription.handle,
           /*forward=*/forwarder->numForwardingSubscribers() > 0,
-          std::move(largest)))
+          std::move(largest),
+          std::move(updateCache)))
       .start();
 }
 
@@ -2143,7 +2183,7 @@ void MoQRelay::fillRequested(
 }
 
 // A session calls its handler only while it is alive.
-folly::coro::Task<Publisher::SubscribeResult>
+folly::coro::movable_task<Publisher::SubscribeResult>
 MoQRelay::SessionHandler::subscribe(
     SubscribeRequest subReq,
     std::shared_ptr<TrackConsumer> consumer) {
@@ -2153,7 +2193,8 @@ MoQRelay::SessionHandler::subscribe(
       std::move(session), std::move(subReq), std::move(consumer));
 }
 
-folly::coro::Task<Publisher::FetchResult> MoQRelay::SessionHandler::fetch(
+folly::coro::movable_task<Publisher::FetchResult>
+MoQRelay::SessionHandler::fetch(
     Fetch fetch,
     std::shared_ptr<FetchConsumer> consumer) {
   auto session = getSession();
@@ -2162,7 +2203,7 @@ folly::coro::Task<Publisher::FetchResult> MoQRelay::SessionHandler::fetch(
       std::move(session), std::move(fetch), std::move(consumer));
 }
 
-folly::coro::Task<Publisher::SubscribeNamespaceResult>
+folly::coro::movable_task<Publisher::SubscribeNamespaceResult>
 MoQRelay::SessionHandler::subscribeNamespace(
     SubscribeNamespace subAnn,
     std::shared_ptr<NamespacePublishHandle> namespacePublishHandle) {
@@ -2172,7 +2213,7 @@ MoQRelay::SessionHandler::subscribeNamespace(
       std::move(session), std::move(subAnn), std::move(namespacePublishHandle));
 }
 
-folly::coro::Task<Publisher::SubscribeTracksResult>
+folly::coro::movable_task<Publisher::SubscribeTracksResult>
 MoQRelay::SessionHandler::subscribeTracks(
     SubscribeTracks subTracks,
     std::shared_ptr<TracksPublishHandle> tracksPublishHandle) {
@@ -2182,14 +2223,14 @@ MoQRelay::SessionHandler::subscribeTracks(
       std::move(session), std::move(subTracks), std::move(tracksPublishHandle));
 }
 
-folly::coro::Task<Publisher::TrackStatusResult>
+folly::coro::movable_task<Publisher::TrackStatusResult>
 MoQRelay::SessionHandler::trackStatus(TrackStatus req) {
   auto session = getSession();
   XCHECK(session);
   return relay_->trackStatus(std::move(session), std::move(req));
 }
 
-folly::coro::Task<Subscriber::PublishNamespaceResult>
+folly::coro::movable_task<Subscriber::PublishNamespaceResult>
 MoQRelay::SessionHandler::publishNamespace(
     PublishNamespace ann,
     std::shared_ptr<Subscriber::PublishNamespaceCallback> callback) {

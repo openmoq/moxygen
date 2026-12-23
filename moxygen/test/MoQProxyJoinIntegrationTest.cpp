@@ -16,12 +16,15 @@
 #include <folly/portability/GTest.h>
 #include <cinttypes>
 #include <cstdio>
+#include <functional>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 
 #include "moxygen/MoQVersions.h"
 #include "moxygen/events/MoQFollyExecutorImpl.h"
+#include "moxygen/mlog/MLogger.h"
 #include "moxygen/proxy/MoQProxy.h"
 #include "moxygen/proxy/test/RecordingFetchConsumer.h"
 #include "moxygen/relay/MoQRelay.h"
@@ -56,7 +59,7 @@ SubscribeRequest liveSubscribe() {
 // test provides, as published location to subgroup.
 class OriginPublisher : public Publisher {
  public:
-  folly::coro::Task<SubscribeResult> subscribe(
+  folly::coro::movable_task<SubscribeResult> subscribe(
       SubscribeRequest sub,
       std::shared_ptr<TrackConsumer> consumer) override {
     subscriptionID = sub.requestID;
@@ -84,7 +87,7 @@ class OriginPublisher : public Publisher {
         std::move(ok));
   }
 
-  folly::coro::Task<FetchResult> fetch(
+  folly::coro::movable_task<FetchResult> fetch(
       Fetch fetch,
       std::shared_ptr<FetchConsumer> consumer) override {
     const auto fetchIndex = fetches.size();
@@ -139,10 +142,15 @@ class OriginPublisher : public Publisher {
           location.object,
           payloadOf(10),
           noExtensions(),
-          /*finFetch=*/i + 1 == served.size());
+          /*finFetch=*/i + 1 == served.size(),
+          /*forwardingPreferenceIsDatagram=*/false,
+          i < objectPriorities.size() ? objectPriorities[i] : std::nullopt);
     }
     if (served.empty()) {
       consumer->endOfFetch();
+    }
+    if (beforeFetchOk) {
+      beforeFetchOk();
     }
     co_return std::make_shared<testing::NiceMock<MockFetchHandle>>(FetchOk{
         fetch.requestID,
@@ -161,6 +169,22 @@ class OriginPublisher : public Publisher {
   std::vector<AbsoluteLocation> fetchEndLimits;
   const std::map<AbsoluteLocation, uint64_t>* history{nullptr};
   bool rejectSubscribe{false};
+  std::vector<std::optional<uint8_t>> objectPriorities;
+  std::function<void()> beforeFetchOk;
+};
+
+// Records the priority of each received FETCH object.
+class FetchPriorityLogger : public MLogger {
+ public:
+  using MLogger::MLogger;
+  void outputLogs() override {}
+  void onFetchObject(Direction dir, DataStream, const ObjectHeader& header)
+      override {
+    if (dir == Direction::Received) {
+      priorities.push_back(header.priority);
+    }
+  }
+  std::vector<std::optional<uint8_t>> priorities;
 };
 
 class FixedUpstreamProvider : public MoQUpstreamProvider {
@@ -170,7 +194,7 @@ class FixedUpstreamProvider : public MoQUpstreamProvider {
       folly::coro::Baton* gate = nullptr)
       : session_(std::move(session)), gate_(gate) {}
 
-  folly::coro::Task<MoQUpstreamSessionResult> getSession(
+  folly::coro::movable_task<MoQUpstreamSessionResult> getSession(
       const FullTrackName&,
       const TrackRequestParameters&,
       bool) override {
@@ -201,18 +225,18 @@ class ProxyJoinIntegrationTest : public testing::TestWithParam<uint64_t> {
              eventBase_.getNotificationQueueSize() > 0);
   }
 
-  void run(folly::coro::Task<void> body) {
+  void run(folly::coro::movable_task<void> body) {
     folly::coro::blockingWait(std::move(body), &eventBase_);
   }
 
-  folly::coro::Task<MoQTestLink*> connect(
+  folly::coro::movable_task<MoQTestLink*> connect(
       std::shared_ptr<Publisher> serverPublisher,
       std::shared_ptr<Subscriber> serverSubscriber = nullptr) {
     return links_.connect(
         std::move(serverPublisher), std::move(serverSubscriber));
   }
 
-  folly::coro::Task<void> startProxy(
+  folly::coro::movable_task<void> startProxy(
       MoQProxyOptions options = {},
       folly::coro::Baton* upstreamGate = nullptr) {
     upstreamLink_ = co_await connect(origin_);
@@ -225,7 +249,7 @@ class ProxyJoinIntegrationTest : public testing::TestWithParam<uint64_t> {
   }
 
   // A viewer whose subscription keeps the proxy's upstream subscription warm.
-  folly::coro::Task<std::shared_ptr<LiveViewerConsumer>> warmViewer() {
+  folly::coro::movable_task<std::shared_ptr<LiveViewerConsumer>> warmViewer() {
     auto* viewer = co_await connect(proxy_);
     auto live = std::make_shared<LiveViewerConsumer>();
     auto res = co_await viewer->client->subscribe(liveSubscribe(), live);
@@ -258,14 +282,14 @@ class ProxyJoinIntegrationTest : public testing::TestWithParam<uint64_t> {
   }
 
   template <typename Predicate>
-  folly::coro::Task<bool> waitUntil(Predicate predicate) {
+  folly::coro::movable_task<bool> waitUntil(Predicate predicate) {
     for (int i = 0; i < 2000 && !predicate(); i++) {
       co_await folly::coro::co_reschedule_on_current_executor;
     }
     co_return predicate();
   }
 
-  folly::coro::Task<void> settle() {
+  folly::coro::movable_task<void> settle() {
     for (int i = 0; i < 100; i++) {
       co_await folly::coro::co_reschedule_on_current_executor;
     }
@@ -283,6 +307,28 @@ class ProxyJoinIntegrationTest : public testing::TestWithParam<uint64_t> {
           payloadOf(objectBytes),
           noExtensions(),
           objectID + 1 == count);
+    }
+  }
+
+  // Holds the origin's bidi stream writes, FETCH_OK included.
+  std::vector<std::shared_ptr<proxygen::test::FakeStreamHandle>>
+  holdOriginReplies() {
+    std::vector<std::shared_ptr<proxygen::test::FakeStreamHandle>> held;
+    for (auto& [id, handle] : upstreamLink_->serverWt->writeHandles) {
+      if ((id & 0x2) == 0) {
+        handle->setImmediateDelivery(false);
+        held.push_back(handle);
+      }
+    }
+    return held;
+  }
+
+  static void releaseOriginReplies(
+      const std::vector<std::shared_ptr<proxygen::test::FakeStreamHandle>>&
+          held) {
+    for (const auto& handle : held) {
+      handle->setImmediateDelivery(true);
+      handle->deliverInflightData();
     }
   }
 
@@ -373,7 +419,7 @@ std::vector<std::string> historyThrough432() {
 } // namespace
 
 TEST_P(ProxyJoinIntegrationTest, PassThroughSharedFetchPopulatesTheCache) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     folly::coro::Baton releaseSession;
     folly::coro::Baton releaseSubscribe;
     origin_->gate = &releaseSubscribe;
@@ -445,7 +491,7 @@ TEST_P(ProxyJoinIntegrationTest, JoiningFetchAheadOfItsSubscribeJoins) {
   if (getDraftMajorVersion(GetParam()) < 18) {
     GTEST_SKIP() << "Before draft 18 requests share the control stream";
   }
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     const std::map<AbsoluteLocation, uint64_t> history{
         {{39, 0}, 0}, {{40, 0}, 0}};
     origin_->history = &history;
@@ -488,7 +534,7 @@ TEST_P(ProxyJoinIntegrationTest, JoiningFetchAheadOfItsSubscribeJoins) {
 TEST_P(
     ProxyJoinIntegrationTest,
     PassThroughFetchSurvivesCacheAdmissionFailure) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     const std::map<AbsoluteLocation, uint64_t> history{
         {{39, 0}, 0}, {{40, 0}, 0}};
     origin_->history = &history;
@@ -509,7 +555,7 @@ TEST_P(
 }
 
 TEST_P(ProxyJoinIntegrationTest, LiveDeliverySurvivesCacheConflict) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     const std::map<AbsoluteLocation, uint64_t> history{{{40, 0}, 0}};
     origin_->history = &history;
     co_await startProxy(MoQProxyOptions{.maxGroupsPerTrack = 4});
@@ -531,7 +577,7 @@ TEST_P(ProxyJoinIntegrationTest, LiveDeliverySurvivesCacheConflict) {
 }
 
 TEST_P(ProxyJoinIntegrationTest, FailedSubscriptionUsesOneFallbackFetch) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     auto primary = std::make_shared<OriginPublisher>();
     primary->rejectSubscribe = true;
     const std::map<AbsoluteLocation, uint64_t> history{
@@ -566,7 +612,7 @@ TEST_P(ProxyJoinIntegrationTest, FailedSubscriptionUsesOneFallbackFetch) {
 }
 
 TEST_P(ProxyJoinIntegrationTest, ExposedJoiningFetchDoesNotFailOver) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     folly::coro::Baton releaseSubscribe;
     auto primary = std::make_shared<OriginPublisher>();
     primary->gate = &releaseSubscribe;
@@ -603,7 +649,7 @@ TEST_P(ProxyJoinIntegrationTest, ExposedJoiningFetchDoesNotFailOver) {
 }
 
 TEST_P(ProxyJoinIntegrationTest, OverlappingJoinsUseOneFullFetchEach) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     const std::map<AbsoluteLocation, uint64_t> history{
         {{38, 0}, 0}, {{39, 0}, 0}, {{40, 0}, 0}};
     origin_->history = &history;
@@ -647,7 +693,7 @@ TEST_P(ProxyJoinIntegrationTest, OverlappingJoinsUseOneFullFetchEach) {
 }
 
 TEST_P(ProxyJoinIntegrationTest, ShortPassThroughFetchDoesNotRetry) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     const std::map<AbsoluteLocation, uint64_t> history{
         {{38, 0}, 0}, {{39, 0}, 0}, {{40, 0}, 0}};
     origin_->history = &history;
@@ -673,7 +719,7 @@ TEST_P(ProxyJoinIntegrationTest, ShortPassThroughFetchDoesNotRetry) {
 // object wait for it locally, receive complete history through it, and then
 // only later locations live. No additional origin fetch is needed.
 TEST_P(ProxyJoinIntegrationTest, MidObjectJoinsAreServedFromTheProxyCache) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     co_await startProxy();
     auto warmLive = co_await warmViewer();
     CO_ASSERT_TRUE(origin_->track != nullptr);
@@ -737,7 +783,7 @@ TEST_P(ProxyJoinIntegrationTest, MidObjectJoinsAreServedFromTheProxyCache) {
 // join gets the newest group first.
 TEST_P(ProxyJoinIntegrationTest, NewestFirstPublisherJoinsReplayInFetchOrder) {
   origin_->groupOrder = GroupOrder::NewestFirst;
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     co_await startProxy();
     auto warmLive = co_await warmViewer();
     CO_ASSERT_TRUE(origin_->track != nullptr);
@@ -789,7 +835,7 @@ TEST_P(ProxyJoinIntegrationTest, NewestFirstPublisherJoinsReplayInFetchOrder) {
 // The real FETCH writer accepts writes even when the transport is not
 // writable; the replay must still wait for writability between objects.
 TEST_P(ProxyJoinIntegrationTest, LocalReplayWaitsForTransportWritability) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     co_await startProxy();
     co_await warmViewer();
     publishGroup(41, 3);
@@ -828,7 +874,7 @@ TEST_P(ProxyJoinIntegrationTest, LocalReplayWaitsForTransportWritability) {
 TEST_P(
     ProxyJoinIntegrationTest,
     RelayResolvesJoinAfterSubscriptionEstablished) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     relay_ = std::make_shared<MoQRelay>();
     folly::coro::Baton releaseSubscribe;
     origin_->gate = &releaseSubscribe;
@@ -869,7 +915,7 @@ TEST_P(ProxyJoinIntegrationTest, RandomizedPublisherJoinsSeeExactlyTheTrack) {
   uint64_t upstreamJoins = 0;
   for (uint32_t seed = 1; seed <= 8; seed++) {
     SCOPED_TRACE(fmt::format("seed={}", seed));
-    run(folly::coro::co_invoke([&, seed]() -> folly::coro::Task<void> {
+    run(folly::coro::co_invoke([&, seed]() -> folly::coro::movable_task<void> {
       std::mt19937 rng(seed);
       co_await startProxy(MoQProxyOptions{.maxGroupsPerTrack = 64});
       co_await warmViewer();
@@ -1001,7 +1047,7 @@ TEST_P(ProxyJoinIntegrationTest, RandomizedPublisherJoinsSeeExactlyTheTrack) {
 // reading. The replay still delivers the whole history, and its bytes return
 // to the budget once it finishes.
 TEST_P(ProxyJoinIntegrationTest, ReplayOutlivesEvictionUnderBudgetPressure) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     co_await startProxy(
         MoQProxyOptions{.maxGroupsPerTrack = 3, .maxCacheBytes = 16 * 1024});
     auto warmLive = co_await warmViewer();
@@ -1049,7 +1095,7 @@ TEST_P(ProxyJoinIntegrationTest, ReplayOutlivesEvictionUnderBudgetPressure) {
 // history; another viewer's replay of the same range completes, and both
 // plans' bytes return to the budget.
 TEST_P(ProxyJoinIntegrationTest, CancelledJoinStopsOnlyItsOwnReplay) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     co_await startProxy();
     co_await warmViewer();
     publishGroup(41, 3);
@@ -1097,7 +1143,7 @@ TEST_P(ProxyJoinIntegrationTest, CancelledJoinStopsOnlyItsOwnReplay) {
 // The viewer learns that the proxy went away, not the track, so it can
 // subscribe elsewhere.
 TEST_P(ProxyJoinIntegrationTest, ProxyCloseEndsViewersWithGoingAway) {
-  run(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+  run(folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
     co_await startProxy();
     auto live = co_await warmViewer();
 
@@ -1107,6 +1153,65 @@ TEST_P(ProxyJoinIntegrationTest, ProxyCloseEndsViewersWithGoingAway) {
     EXPECT_EQ(live->done->statusCode, PublishDoneStatusCode::GOING_AWAY);
   }));
 }
+
+// Standalone FETCH through the proxy, at every version.
+class ProxyFetchIntegrationTest : public ProxyJoinIntegrationTest {
+ protected:
+  // The viewer gets the origin's priorities before the origin's FETCH_OK.
+  folly::coro::Task<void> expectOriginPriorities(bool liveSubscriber) {
+    const std::map<AbsoluteLocation, uint64_t> history{
+        {{1, 0}, 0}, {{2, 0}, 0}};
+    origin_->history = &history;
+    origin_->objectPriorities = {0, 5};
+    std::vector<std::shared_ptr<proxygen::test::FakeStreamHandle>> held;
+    origin_->beforeFetchOk = [&] { held = holdOriginReplies(); };
+    co_await startProxy();
+    if (liveSubscriber) {
+      // The proxy then also caches the FETCH's objects.
+      co_await warmViewer();
+    }
+    auto* viewer = co_await connect(proxy_);
+    auto logger = std::make_shared<FetchPriorityLogger>(VantagePoint::CLIENT);
+    viewer->client->setLogger(logger);
+
+    auto fetch = folly::coro::co_withExecutor(
+                     &eventBase_,
+                     viewer->client->fetch(
+                         Fetch(
+                             RequestID(0),
+                             kTrack,
+                             AbsoluteLocation{1, 0},
+                             AbsoluteLocation{2, 1},
+                             kDefaultPriority,
+                             GroupOrder::OldestFirst),
+                         std::make_shared<RecordingFetchConsumer>()))
+                     .start();
+    CO_ASSERT_TRUE(
+        co_await waitUntil([&] { return logger->priorities.size() == 2; }));
+    EXPECT_EQ(logger->priorities, (std::vector<std::optional<uint8_t>>{0, 5}));
+    EXPECT_FALSE(fetch.isReady());
+
+    releaseOriginReplies(held);
+    auto result = co_await std::move(fetch);
+    CO_ASSERT_TRUE(result.hasValue()) << result.error().reasonPhrase;
+  }
+};
+
+TEST_P(ProxyFetchIntegrationTest, ProxyFetchKeepsUpstreamPriority) {
+  run(expectOriginPriorities(/*liveSubscriber=*/false));
+}
+
+TEST_P(ProxyFetchIntegrationTest, CachedProxyFetchKeepsUpstreamPriority) {
+  run(expectOriginPriorities(/*liveSubscriber=*/true));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllVersions,
+    ProxyFetchIntegrationTest,
+    testing::ValuesIn(kSupportedVersions),
+    [](const testing::TestParamInfo<uint64_t>& info) {
+      return "Draft" + std::to_string(getDraftMajorVersion(info.param));
+    });
 
 // Draft 22 retires Joining FETCH.
 static std::vector<uint64_t> joiningFetchVersions() {

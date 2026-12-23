@@ -52,7 +52,7 @@ class MoQCache {
   //
   // MoQCache internally coalesces multiple concurrent upstream requests for the
   // same object.
-  folly::coro::Task<Publisher::FetchResult> fetch(
+  folly::coro::movable_task<Publisher::FetchResult> fetch(
       Fetch fetch,
       std::shared_ptr<FetchConsumer> consumer,
       std::shared_ptr<Publisher> upstream);
@@ -136,6 +136,8 @@ class MoQCache {
       const FullTrackName& ftn,
       std::optional<AbsoluteLocation> largest,
       Extensions extensions);
+  // Largest from REQUEST_UPDATE_OK, which does not carry track properties.
+  void updateLargest(const FullTrackName& ftn, AbsoluteLocation largest);
 
   TimePoint now() const {
     return clock_();
@@ -155,6 +157,7 @@ class MoQCache {
         size_t inPayloadSize,
         bool inComplete,
         bool inForwardingPreferenceIsDatagram = false,
+        std::optional<uint8_t> inPriority = std::nullopt,
         TimePoint inCachedAt = TimePoint::min())
         : subgroup(inSubgroup),
           status(inStatus),
@@ -163,6 +166,7 @@ class MoQCache {
           payloadSize(inPayloadSize),
           complete(inComplete),
           forwardingPreferenceIsDatagram(inForwardingPreferenceIsDatagram),
+          priority(inPriority),
           cachedAt(inCachedAt) {}
 
     uint64_t subgroup{0};
@@ -172,6 +176,8 @@ class MoQCache {
     size_t payloadSize; // Cached byte count — avoids recomputing chain length
     bool complete{false};
     bool forwardingPreferenceIsDatagram{false};
+    // Unset if the publisher did not set one.
+    std::optional<uint8_t> priority;
     TimePoint cachedAt;
   };
 
@@ -211,6 +217,7 @@ class MoQCache {
         Payload payload,
         bool complete,
         bool forwardingPreferenceIsDatagram,
+        std::optional<uint8_t> priority,
         TimePoint now);
 
     // Ends the group at lastObjectID, so later objects in it are gaps. Fails
@@ -365,14 +372,14 @@ class MoQCache {
   CacheEntry*
   getCachedObjectMaybe(CacheTrack& track, AbsoluteLocation obj, TimePoint now);
 
-  folly::coro::Task<Publisher::FetchResult> fetchImpl(
+  folly::coro::movable_task<Publisher::FetchResult> fetchImpl(
       std::shared_ptr<FetchHandle> fetchHandle,
       Fetch fetch,
       std::shared_ptr<CacheTrack> track,
       std::shared_ptr<FetchConsumer> consumer,
       std::shared_ptr<Publisher> upstream);
 
-  folly::coro::Task<Publisher::FetchResult> fetchUpstream(
+  folly::coro::movable_task<Publisher::FetchResult> fetchUpstream(
       std::shared_ptr<MoQCache::FetchHandle> fetchHandle,
       const AbsoluteLocation& fetchStart,
       const AbsoluteLocation& fetchEnd,
@@ -382,9 +389,8 @@ class MoQCache {
       std::shared_ptr<FetchConsumer> consumer,
       std::shared_ptr<Publisher> upstream);
 
-  folly::coro::Task<folly::Expected<folly::Unit, FetchError>> handleBlocked(
-      std::shared_ptr<FetchConsumer> consumer,
-      const Fetch& fetch);
+  folly::coro::movable_task<folly::Expected<folly::Unit, FetchError>>
+  handleBlocked(std::shared_ptr<FetchConsumer> consumer, const Fetch& fetch);
 
   // A FETCH response has no END_OF_TRACK object, so the FETCH_OK flag is the
   // only way a fetch learns the track ended inside the range.
@@ -426,6 +432,7 @@ class MoQCache {
       Payload payload,
       bool complete,
       bool forwardingPreferenceIsDatagram,
+      std::optional<uint8_t> priority,
       TimePoint now);
 };
 

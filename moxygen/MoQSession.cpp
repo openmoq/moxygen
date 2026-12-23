@@ -269,10 +269,12 @@ class StreamPublisherImpl
       Payload payload,
       Extensions extensions,
       bool finFetch,
-      bool forwardingPreferenceIsDatagram = false) override {
+      bool forwardingPreferenceIsDatagram = false,
+      std::optional<uint8_t> priority = std::nullopt) override {
     if (!setGroupAndSubgroup(groupID, subgroupID)) {
       return publishFailure(MoQPublishError::API_ERROR, "Group moved back");
     }
+    header_.priority = priority.value_or(publisherPriority());
     header_.status = ObjectStatus::NORMAL;
     return objectImpl(
         objectID,
@@ -288,10 +290,12 @@ class StreamPublisherImpl
       uint64_t objectID,
       uint64_t length,
       Payload initialPayload,
-      Extensions extensions) override {
+      Extensions extensions,
+      std::optional<uint8_t> priority = std::nullopt) override {
     if (!setGroupAndSubgroup(groupID, subgroupID)) {
       return publishFailure(MoQPublishError::API_ERROR, "Group moved back");
     }
+    header_.priority = priority.value_or(publisherPriority());
     header_.status = ObjectStatus::NORMAL;
     return beginObject(
         objectID, length, std::move(initialPayload), std::move(extensions));
@@ -538,6 +542,10 @@ class StreamPublisherImpl
     return true;
   }
 
+  uint8_t publisherPriority() const {
+    return publisher_->getPublisherPriority().value_or(kDefaultPriority);
+  }
+
   folly::Expected<folly::Unit, MoQPublishError> ensureWriteHandle();
   // Writes held for stream credit are flushed when it arrives, whether or not
   // the producer waits for readiness again.
@@ -636,7 +644,7 @@ StreamPublisherImpl::StreamPublisherImpl(
           0,
           0,
           std::numeric_limits<uint64_t>::max(),
-          kDefaultPriority,
+          std::nullopt,
           ObjectStatus::NORMAL),
       moqFrameWriter_(publisher->getVersion()) {
   deliveryCallback_ = std::move(deliveryCallback);
@@ -1288,12 +1296,11 @@ StreamPublisherImpl::ensureWriteHandle() {
     return folly::unit;
   }
 
-  // Only a FETCH gets here, before its first object. FetchConsumer does not
-  // take a priority, so every object is sent at the publisher's.
-  header_.priority =
-      publisher_->getPublisherPriority().value_or(kDefaultPriority);
+  // Only a FETCH gets here. Its stream takes the first object's priority.
   auto priority = publisher_->elementPriority(
-      header_.group, header_.subgroup, *header_.priority);
+      header_.group,
+      header_.subgroup,
+      header_.priority.value_or(publisherPriority()));
   // Streams already waiting for credit go first.
   if (publisher_->numUniStreamRequests() == 0) {
     if (auto* stream = wt->createUniStream().value_or(nullptr)) {
@@ -1518,7 +1525,7 @@ class RequestUpdateSequencer {
 folly::coro::Task<void> runRequestUpdate(
     // The task may outlive the publisher's reference to the handle.
     std::shared_ptr<void> handle,
-    folly::coro::Task<RequestUpdateSequencer::Result> task,
+    folly::coro::movable_task<RequestUpdateSequencer::Result> task,
     RequestID requestID,
     std::string exceptionPhrase,
     folly::Function<void(RequestUpdateSequencer::Result)> done) {
@@ -1645,7 +1652,8 @@ std::optional<std::chrono::milliseconds> requestLimit(
   return std::nullopt;
 }
 
-folly::coro::Task<folly::Expected<PublishOk, PublishError>> awaitPublishReply(
+folly::coro::movable_task<folly::Expected<PublishOk, PublishError>>
+awaitPublishReply(
     folly::coro::Future<void> replyFuture,
     std::shared_ptr<std::optional<folly::Expected<PublishOk, PublishError>>>
         result) {
@@ -3744,7 +3752,7 @@ void MoQSession::cleanup() {
 
 void MoQSession::spawnInboundHandler(
     RequestID requestID,
-    folly::coro::Task<void> handler) {
+    folly::coro::movable_task<void> handler) {
   // cleanup() cancels every registered source. A source registered after
   // cleanup() starts out cancelled.
   auto& source = inboundRequests_[requestID];
@@ -3765,13 +3773,13 @@ void MoQSession::spawnInboundHandler(
 
 void MoQSession::startDetached(
     folly::CancellationToken token,
-    folly::coro::Task<void> task) {
+    folly::coro::movable_task<void> task) {
   startDetached(std::move(token), std::move(task), nullptr);
 }
 
 void MoQSession::startDetached(
     folly::CancellationToken token,
-    folly::coro::Task<void> task,
+    folly::coro::movable_task<void> task,
     folly::Function<void()> onDone) {
   co_withExecutor(
       exec_.get(), co_withCancellation(std::move(token), std::move(task)))
@@ -4233,7 +4241,7 @@ void MoQSession::close(
   }
 }
 
-folly::coro::Task<void> MoQSession::controlWriteLoop(
+folly::coro::movable_task<void> MoQSession::controlWriteLoop(
     proxygen::WebTransport::StreamWriteHandle* controlStream) {
   XLOG(DBG1) << __func__ << " sess=" << this;
   auto g = folly::makeGuard([func = __func__, this] {
@@ -4275,7 +4283,7 @@ folly::coro::Task<void> MoQSession::controlWriteLoop(
   }
 }
 
-folly::coro::Task<Setup> MoQSession::setup(Setup setup) {
+folly::coro::movable_task<Setup> MoQSession::setup(Setup setup) {
   auto res = sendSetup(std::move(setup));
   if (res.hasError()) {
     throw std::runtime_error("Failed to write setup");
@@ -4419,7 +4427,7 @@ void MoQSession::markSetupComplete() {
   signalAll(setupWaiters_);
 }
 
-folly::coro::Task<Setup> MoQSession::awaitPeerSetup() {
+folly::coro::movable_task<Setup> MoQSession::awaitPeerSetup() {
   XLOG(DBG1) << __func__ << " sess=" << this;
   auto deletedToken = cancellationSource_.getToken();
   auto token = co_await folly::coro::co_current_cancellation_token;
@@ -4695,7 +4703,7 @@ void MoQSession::BidiRequestCallback::onSubscribeTracks(
   }
 }
 
-folly::coro::Task<void> MoQSession::controlReadLoop(
+folly::coro::movable_task<void> MoQSession::controlReadLoop(
     ReadHandleRef readHandle,
     proxygen::WebTransport::StreamData initialData,
     std::unique_ptr<MoQControlCodec> codec,
@@ -5358,6 +5366,7 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
       uint64_t group,
       uint64_t subgroup,
       uint64_t objectID,
+      std::optional<uint8_t> priority,
       Extensions extensions,
       uint64_t length,
       Payload initialPayload,
@@ -5376,9 +5385,6 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
     }
     folly::Expected<folly::Unit, MoQPublishError> res{folly::unit};
     if (objectComplete) {
-      // Handle fetch and subscribe consumers differently due to different
-      // signatures for FetchConsumer::object (has
-      // forwardingPreferenceIsDatagram)
       if (fetchState_) {
         res = fetchState_->getFetchCallback()->object(
             group,
@@ -5387,7 +5393,8 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
             std::move(initialPayload),
             std::move(extensions),
             streamComplete,
-            forwardingPreferenceIsDatagram);
+            forwardingPreferenceIsDatagram,
+            priority);
       } else {
         res = subgroupCallback_->object(
             objectID,
@@ -5398,16 +5405,18 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
       if (streamComplete) {
         endOfSubgroup();
       }
-    } else {
-      res = invokeCallback(
-          &SubgroupConsumer::beginObject,
-          &FetchConsumer::beginObject,
+    } else if (fetchState_) {
+      res = fetchState_->getFetchCallback()->beginObject(
           group,
           subgroup,
           objectID,
           length,
           std::move(initialPayload),
-          std::move(extensions));
+          std::move(extensions),
+          priority);
+    } else {
+      res = subgroupCallback_->beginObject(
+          objectID, length, std::move(initialPayload), std::move(extensions));
     }
     return toParseResult(res);
   }
@@ -5626,7 +5635,7 @@ class ObjectStreamCallback : public MoQObjectStreamCodec::ObjectCallback {
 
 } // namespace detail
 
-folly::coro::Task<void> MoQSession::dataStreamReadLoop(
+folly::coro::movable_task<void> MoQSession::dataStreamReadLoop(
     std::shared_ptr<MoQSession> session,
     ReadHandleRef readHandle,
     proxygen::WebTransport::StreamData initialBufferedData) {
@@ -5959,7 +5968,7 @@ void MoQSession::onSubscribeImpl(
   bindJoiningDependencies(requestID);
 }
 
-folly::coro::Task<void> MoQSession::handleSubscribe(
+folly::coro::movable_task<void> MoQSession::handleSubscribe(
     SubscribeRequest sub,
     std::shared_ptr<TrackPublisherImpl> trackPublisher,
     std::shared_ptr<ReplyContext> replyContext) {
@@ -6554,8 +6563,8 @@ class MoQSession::ReceiverSubscriptionHandle
     setRequestUpdateState(RequestUpdateState::REJECTED);
   }
 
-  folly::coro::Task<SubscriptionHandle::RequestUpdateResult> requestUpdate(
-      RequestUpdate requestUpdate) override {
+  folly::coro::movable_task<SubscriptionHandle::RequestUpdateResult>
+  requestUpdate(RequestUpdate requestUpdate) override {
     auto session = session_;
     if (!session) {
       co_return folly::makeUnexpected(
@@ -6776,7 +6785,7 @@ bool MoQSession::installPublishReceiveState(
   return true;
 }
 
-folly::coro::Task<void> MoQSession::handlePublish(
+folly::coro::movable_task<void> MoQSession::handlePublish(
     PublishRequest publish,
     std::shared_ptr<ReceiverSubscriptionHandle> publishHandle,
     std::shared_ptr<ReplyContext> replyContext) {
@@ -7247,7 +7256,7 @@ void MoQSession::onFetchImpl(
           std::move(dependency)));
 }
 
-folly::coro::Task<void> MoQSession::handleFetch(
+folly::coro::movable_task<void> MoQSession::handleFetch(
     Fetch fetch,
     std::shared_ptr<FetchPublisherImpl> fetchPublisher,
     std::shared_ptr<ReplyContext> replyContext,
@@ -7441,7 +7450,7 @@ void MoQSession::onTrackStatusImpl(
   }
 }
 
-folly::coro::Task<void> MoQSession::handleTrackStatus(
+folly::coro::movable_task<void> MoQSession::handleTrackStatus(
     TrackStatus trackStatus,
     std::shared_ptr<ReplyContext> replyContext) {
   co_await folly::coro::co_safe_point;
@@ -7618,8 +7627,8 @@ void MoQSession::handleSubscribeUpdateOkFromRequestOk(
   reply->setResult(requestOk);
 }
 
-folly::coro::Task<MoQSession::TrackStatusResult> MoQSession::trackStatus(
-    TrackStatus trackStatus) {
+folly::coro::movable_task<MoQSession::TrackStatusResult>
+MoQSession::trackStatus(TrackStatus trackStatus) {
   MOQ_SUBSCRIBER_STATS(subscriberStatsCallback_, onTrackStatus);
   XLOG(DBG1) << __func__ << " ftn=" << trackStatus.fullTrackName
              << "sess=" << this;
@@ -8049,7 +8058,7 @@ RequestID MoQSession::getNextRequestID() {
   return ret;
 }
 
-folly::coro::Task<void> MoQSession::sendFetchForFill(
+folly::coro::movable_task<void> MoQSession::sendFetchForFill(
     std::shared_ptr<MoQSession> session, // keeps session alive
     RequestID subscribeID,
     SubscribeRequest sub,
@@ -8119,7 +8128,7 @@ folly::coro::Task<void> MoQSession::sendFetchForFill(
   consumer->reset(ResetStreamErrorCode::INTERNAL_ERROR);
 }
 
-folly::coro::Task<Publisher::SubscribeResult> MoQSession::subscribe(
+folly::coro::movable_task<Publisher::SubscribeResult> MoQSession::subscribe(
     SubscribeRequest sub,
     std::shared_ptr<TrackConsumer> callback) {
   XLOG(DBG1) << __func__ << " sess=" << this;
@@ -8677,7 +8686,7 @@ class MoQSession::ReceiverFetchHandle : public Publisher::FetchHandle,
     trackStats_ = std::move(stats);
   }
 
-  folly::coro::Task<FetchHandle::RequestUpdateResult> requestUpdate(
+  folly::coro::movable_task<FetchHandle::RequestUpdateResult> requestUpdate(
       RequestUpdate reqUpdate) override {
     co_return folly::makeUnexpected(
         RequestError{
@@ -8701,7 +8710,7 @@ class MoQSession::ReceiverFetchHandle : public Publisher::FetchHandle,
   std::shared_ptr<MoQTrackStats> trackStats_{std::make_shared<MoQTrackStats>()};
 };
 
-folly::coro::Task<Publisher::FetchResult> MoQSession::fetch(
+folly::coro::movable_task<Publisher::FetchResult> MoQSession::fetch(
     Fetch fetch,
     std::shared_ptr<FetchConsumer> consumer) {
   XLOG(DBG1) << __func__ << " sess=" << this;
@@ -8935,7 +8944,7 @@ void MoQSession::fetchCancel(
   }
 }
 
-folly::coro::Task<MoQSession::JoinResult> MoQSession::join(
+folly::coro::movable_task<MoQSession::JoinResult> MoQSession::join(
     SubscribeRequest sub,
     std::shared_ptr<TrackConsumer> subscribeCallback,
     uint64_t joiningStart,
@@ -9024,7 +9033,7 @@ void MoQSession::replayBufferedUniStreams() {
   bufferedPreSetupUniStreams_.clear();
 }
 
-folly::coro::Task<void> MoQSession::handlePreSetupUniStream(
+folly::coro::movable_task<void> MoQSession::handlePreSetupUniStream(
     std::shared_ptr<MoQSession> session, // keeps session alive
     ReadHandleRef readHandle) {
   co_await folly::coro::co_safe_point;
@@ -9190,7 +9199,7 @@ std::optional<MoQSession::BidiStreamConfig> MoQSession::getBidiStreamConfig(
   }
 }
 
-folly::coro::Task<void> MoQSession::bidiStreamDemuxer(
+folly::coro::movable_task<void> MoQSession::bidiStreamDemuxer(
     ReadHandleRef readHandle,
     std::shared_ptr<BidiStreamControl> control) noexcept {
   co_await folly::coro::co_safe_point;
