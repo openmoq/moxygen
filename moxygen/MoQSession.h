@@ -255,6 +255,13 @@ class MoQSession : public Subscriber,
   }
   void setPublishHandler(std::shared_ptr<Publisher> publishHandler);
   void setSubscribeHandler(std::shared_ptr<Subscriber> subscribeHandler);
+  // Serves the peer's SUBSCRIBE, FETCH and TRACK_STATUS for the session-level
+  // tracks in ns, a Track Namespace whose first field is ".session". On draft
+  // 17 and later, the session rejects other session-level requests with
+  // DOES_NOT_EXIST. Null removes the publisher for ns.
+  void setSessionTrackPublisher(
+      TrackNamespace ns,
+      std::shared_ptr<Publisher> publisher);
 
   Subscriber::PublishResult publish(
       PublishRequest pub,
@@ -1025,6 +1032,11 @@ class MoQSession : public Subscriber,
       Priority subPriority,
       GroupOrder groupOrder);
 
+  // The handler for the peer's request for ftn, or null if there is none.
+  std::shared_ptr<Publisher> publisherFor(const FullTrackName& ftn) const;
+  RequestError noPublisherError(RequestID requestID, const FullTrackName& ftn)
+      const;
+
   folly::coro::Task<void> handleTrackStatus(
       TrackStatus trackStatus,
       std::shared_ptr<ReplyContext> replyContext);
@@ -1234,6 +1246,10 @@ class MoQSession : public Subscriber,
       PublishNamespace publishNamespace,
       std::shared_ptr<ReplyContext> replyContext);
 
+  // Whether ns is a session-level namespace on this session.
+  bool isSessionLevel(const TrackNamespace& ns) const;
+  static RequestError sessionLevelError(RequestID requestID);
+
   // Returns false if nothing was sent, so no reply will arrive.
   bool requestUpdate(
       const RequestUpdate& reqUpdate,
@@ -1431,6 +1447,11 @@ class MoQSession : public Subscriber,
       inboundRequests_;
   std::shared_ptr<Subscriber> subscribeHandler_;
   std::shared_ptr<Publisher> publishHandler_;
+  folly::F14FastMap<
+      TrackNamespace,
+      std::shared_ptr<Publisher>,
+      TrackNamespace::hash>
+      sessionTrackPublishers_;
 
   // The reply to a local PUBLISH, TRACK_STATUS or REQUEST_UPDATE. The pending
   // entry owns the promise, so erasing it unanswered breaks the waiter; the

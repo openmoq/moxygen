@@ -37,6 +37,7 @@ constexpr uint64_t kMaxGoawayUriLength(8192);
 // how long to wait for the peer's close after the control stream is lost
 constexpr std::chrono::milliseconds kMinControlStreamLossGrace{200};
 constexpr std::chrono::milliseconds kMaxControlStreamLossGrace{1000};
+constexpr std::string_view kSessionLevelField = ".session";
 
 // Bit allocations for 32-bit order: sub=5, pub=8, group=14, subgroup=5
 constexpr uint32_t kSubPriBits = 5;
@@ -3740,6 +3741,7 @@ void MoQSession::cleanup() {
   // references are released.
   publishHandler_.reset();
   subscribeHandler_.reset();
+  sessionTrackPublishers_.clear();
 }
 
 void MoQSession::spawnInboundHandler(
@@ -5881,12 +5883,10 @@ void MoQSession::onSubscribeImpl(
         *replyContext);
     return;
   }
-  if (!publishHandler_) {
-    XLOG(DBG1) << __func__ << " No publisher callback set";
+  if (!publisherFor(subscribeRequest.fullTrackName)) {
+    XLOG(DBG1) << __func__ << " No publisher for the track";
     subscribeError(
-        {subscribeRequest.requestID,
-         SubscribeErrorCode::INTERNAL_ERROR,
-         "No publisher callback set"},
+        noPublisherError(requestID, subscribeRequest.fullTrackName),
         *replyContext);
     return;
   }
@@ -5982,12 +5982,10 @@ folly::coro::Task<void> MoQSession::handleSubscribe(
   params.eraseAllParamsOfType(TrackRequestParamKey::DELIVERY_TIMEOUT);
 
   // The application can clear the handler while this request is queued.
-  if (!publishHandler_) {
+  auto publisher = publisherFor(sub.fullTrackName);
+  if (!publisher) {
     subscribeError(
-        {requestID,
-         SubscribeErrorCode::INTERNAL_ERROR,
-         "No publisher callback set"},
-        *replyContext);
+        noPublisherError(requestID, sub.fullTrackName), *replyContext);
     co_return;
   }
   auto token = co_await folly::coro::co_current_cancellation_token;
@@ -5995,7 +5993,7 @@ folly::coro::Task<void> MoQSession::handleSubscribe(
   // SUBSCRIBE is suspended on the dependency's future, so it resumes through
   // the executor after subscribe() is entered.
   resolveJoiningDependencies(requestID, trackPublisher->fullTrackName());
-  auto subscribeResult = co_await co_awaitTry(publishHandler_->subscribe(
+  auto subscribeResult = co_await co_awaitTry(publisher->subscribe(
       std::move(sub), std::static_pointer_cast<TrackConsumer>(trackPublisher)));
   // Whoever cancels the token also fails the joining dependencies, and after
   // the destructor cancels it the session is gone.
@@ -6700,6 +6698,11 @@ void MoQSession::onPublishImpl(
     return;
   }
 
+  if (isSessionLevel(publish.fullTrackName.trackNamespace)) {
+    publishError(sessionLevelError(publish.requestID), *replyContext);
+    return;
+  }
+
   if (!subscribeHandler_) {
     XLOG(DBG1) << __func__ << " No subscriber callback set";
     publishError(
@@ -7175,13 +7178,12 @@ void MoQSession::onFetchImpl(
         *replyContext);
     return;
   }
-  if (!publishHandler_) {
-    XLOG(DBG1) << __func__ << " No publisher callback set";
+  // A joining FETCH does not carry a track name, so it goes to the publish
+  // handler.
+  if (!publisherFor(fetch.fullTrackName)) {
+    XLOG(DBG1) << __func__ << " No publisher for the track";
     fetchError(
-        {fetch.requestID,
-         FetchErrorCode::INTERNAL_ERROR,
-         "No publisher callback set"},
-        *replyContext);
+        noPublisherError(fetch.requestID, fetch.fullTrackName), *replyContext);
     return;
   }
   if (standalone) {
@@ -7278,7 +7280,8 @@ folly::coro::Task<void> MoQSession::handleFetch(
     fetch.fullTrackName = std::move(*trackName);
     fetchPublisher->setFullTrackName(fetch.fullTrackName);
   }
-  if (!fetchPublisher->getStreamPublisher() || !publishHandler_) {
+  auto publisher = publisherFor(fetch.fullTrackName);
+  if (!fetchPublisher->getStreamPublisher() || !publisher) {
     MOQ_SESSION_ERROR("Fetch Publisher killed");
     fetchError(
         {requestID, FetchErrorCode::INTERNAL_ERROR, "Fetch Failed"},
@@ -7286,8 +7289,8 @@ folly::coro::Task<void> MoQSession::handleFetch(
         fetchPublisher.get());
     co_return;
   }
-  auto fetchResult = co_await co_awaitTry(publishHandler_->fetch(
-      std::move(fetch), fetchPublisher->getStreamPublisher()));
+  auto fetchResult = co_await co_awaitTry(
+      publisher->fetch(std::move(fetch), fetchPublisher->getStreamPublisher()));
   if (token.isCancellationRequested()) {
     // The fetch was cancelled before this handle was installed.
     if (fetchResult.hasValue()) {
@@ -7426,12 +7429,10 @@ void MoQSession::onTrackStatusImpl(
         *replyContext);
     return;
   }
-  if (!publishHandler_) {
-    XLOG(DBG1) << __func__ << "No publisher callback set";
+  if (!publisherFor(trackStatus.fullTrackName)) {
+    XLOG(DBG1) << __func__ << " No publisher for the track";
     trackStatusError(
-        {trackStatus.requestID,
-         TrackStatusErrorCode::INTERNAL_ERROR,
-         "No publisher callback set"},
+        noPublisherError(trackStatus.requestID, trackStatus.fullTrackName),
         *replyContext);
   } else {
     auto requestID = trackStatus.requestID;
@@ -7451,18 +7452,17 @@ folly::coro::Task<void> MoQSession::handleTrackStatus(
       getDraftMajorVersion(getNegotiatedVersion()) < 22 ||
       trackStatus.includeProperties;
   // The application can clear the handler while this request is queued.
-  if (!publishHandler_) {
+  auto publisher = publisherFor(trackStatus.fullTrackName);
+  if (!publisher) {
     trackStatusError(
-        {trackStatus.requestID,
-         TrackStatusErrorCode::INTERNAL_ERROR,
-         "No publisher callback set"},
+        noPublisherError(trackStatus.requestID, trackStatus.fullTrackName),
         *replyContext);
     retireRequestID(/*signalWriteLoop=*/false);
     co_return;
   }
   auto token = co_await folly::coro::co_current_cancellation_token;
   auto trackStatusResult =
-      co_await co_awaitTry(publishHandler_->trackStatus(trackStatus));
+      co_await co_awaitTry(publisher->trackStatus(trackStatus));
   if (token.isCancellationRequested()) {
     co_return;
   }
@@ -9976,6 +9976,55 @@ void MoQSession::setSubscribeHandler(
     scoped->bind(shared_from_this());
   }
   subscribeHandler_ = std::move(subscribeHandler);
+}
+
+void MoQSession::setSessionTrackPublisher(
+    TrackNamespace ns,
+    std::shared_ptr<Publisher> publisher) {
+  if (!publisher) {
+    sessionTrackPublishers_.erase(ns);
+    return;
+  }
+  if (auto* scoped = dynamic_cast<SessionScoped*>(publisher.get())) {
+    scoped->bind(shared_from_this());
+  }
+  sessionTrackPublishers_[std::move(ns)] = std::move(publisher);
+}
+
+bool MoQSession::isSessionLevel(const TrackNamespace& ns) const {
+  return getDraftMajorVersion(getNegotiatedVersion()) >= 17 && !ns.empty() &&
+      ns[0] == kSessionLevelField;
+}
+
+RequestError MoQSession::sessionLevelError(RequestID requestID) {
+  return RequestError{
+      requestID,
+      RequestErrorCode::DOES_NOT_EXIST,
+      "unknown session-level track or namespace"};
+}
+
+std::shared_ptr<Publisher> MoQSession::publisherFor(
+    const FullTrackName& ftn) const {
+  if (!isSessionLevel(ftn.trackNamespace)) {
+    return publishHandler_;
+  }
+  // MOQT does not define a track with an empty name in a session-level
+  // namespace.
+  if (ftn.trackName.empty()) {
+    return nullptr;
+  }
+  auto it = sessionTrackPublishers_.find(ftn.trackNamespace);
+  return it == sessionTrackPublishers_.end() ? nullptr : it->second;
+}
+
+RequestError MoQSession::noPublisherError(
+    RequestID requestID,
+    const FullTrackName& ftn) const {
+  if (isSessionLevel(ftn.trackNamespace)) {
+    return sessionLevelError(requestID);
+  }
+  return RequestError{
+      requestID, RequestErrorCode::INTERNAL_ERROR, "No publisher callback set"};
 }
 
 std::shared_ptr<ReplyContext> MoQSession::makeReplyContext(

@@ -120,6 +120,7 @@ moxygen_add_test(TARGET MoQSessionTests
     MoQSessionPublishNamespaceTests.cpp
     MoQSessionPublishTests.cpp
     MoQSessionRequestUpdateTests.cpp
+    MoQSessionSessionLevelTests.cpp
     MoQSessionStreamCreditTests.cpp
     MoQSessionSubscribeNamespaceTests.cpp
     MoQSessionSubscribeTests.cpp
