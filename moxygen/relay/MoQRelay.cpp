@@ -9,6 +9,7 @@
 #include "moxygen/FillFetch.h"
 #include "moxygen/MoQFilters.h"
 #include "moxygen/MoQFramer.h"
+#include "moxygen/MoQLocation.h"
 #include "moxygen/MoQTrackProperties.h"
 
 #include <deque>
@@ -76,18 +77,6 @@ folly::coro::movable_task<void> MoQRelay::doSubscribeUpdate(
       largest.complete(param.largestObject);
       break;
     }
-  }
-}
-
-folly::coro::movable_task<void> MoQRelay::doPublishForwardUpdate(
-    std::shared_ptr<Publisher::SubscriptionHandle> handle,
-    bool forward) {
-  RequestUpdate update;
-  update.forward = forward;
-  auto updateRes = co_await handle->requestUpdate(std::move(update));
-  if (updateRes.hasError()) {
-    XLOG(ERR) << "PUBLISH forward update failed: "
-              << updateRes.error().reasonPhrase;
   }
 }
 
@@ -491,8 +480,6 @@ Subscriber::PublishResult MoQRelay::publish(
     }
   }
 
-  const auto majorVersion =
-      getDraftMajorVersion(session->getNegotiatedVersion());
   bool wasEmpty = !nodePtr->hasLocalSessions();
 
   auto it = subscriptions_.find(pub.fullTrackName);
@@ -588,24 +575,11 @@ Subscriber::PublishResult MoQRelay::publish(
   const bool shouldForward = nForwardingSubscribers > 0;
   PublishOk publishOk;
   publishOk.requestID = pub.requestID;
-  if (majorVersion >= 22) {
-    if (pub.forward != shouldForward) {
-      auto exec = session->getExecutor();
-      co_withExecutor(exec, doPublishForwardUpdate(rsub.handle, shouldForward))
-          .start([](folly::Try<void>&& result) {
-            if (result.hasException()) {
-              XLOG(ERR) << "PUBLISH forward update failed with exception: "
-                        << result.exception().what();
-            }
-          });
-    }
-  } else {
-    publishOk.forward = shouldForward;
-    publishOk.subscriberPriority = kDefaultPriority;
-    publishOk.groupOrder = pub.groupOrder;
-    publishOk.filter =
-        LocationFilter::range(kLocationMin, {kLocationMax.group, 0});
-  }
+  publishOk.forward = shouldForward;
+  publishOk.subscriberPriority = kDefaultPriority;
+  publishOk.groupOrder = pub.groupOrder;
+  publishOk.filter =
+      LocationFilter::range(kLocationMin, {kLocationMax.group, 0});
 
   return Subscriber::PublishConsumerAndReplyTask{
       filter, // Return filter, not forwarder directly
@@ -651,6 +625,17 @@ folly::coro::movable_task<void> MoQRelay::publishToSession(
   auto publishRequest = subscriber->getPublishRequest();
   if (subscribeTracksSettings.has_value()) {
     applySubscribeTracksSettings(publishRequest, *subscribeTracksSettings);
+    if (const auto* filter = subscribeTracksSettings->getFirstParam(
+            folly::to_underlying(TrackRequestParamKey::LOCATION_FILTER))) {
+      subscriber->filter = filter->asLocationFilter;
+      subscriber->range =
+          toSubscribeRange(subscriber->filter, forwarder->largest());
+    }
+    if (auto priority = getFirstIntParam(
+            *subscribeTracksSettings,
+            TrackRequestParamKey::SUBSCRIBER_PRIORITY)) {
+      subscriber->priority = static_cast<uint8_t>(*priority);
+    }
   }
   if (!includeProperties &&
       getDraftMajorVersion(session->getNegotiatedVersion()) >= 22) {
