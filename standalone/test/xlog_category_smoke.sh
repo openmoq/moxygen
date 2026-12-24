@@ -119,7 +119,7 @@ run_mvfst() {
 # macOS ships bash 3.2, which has neither associative arrays nor namerefs.
 LAYERS=(moxygen fizz quic.mvfst wangle proxygen folly)
 MARKERS=(
-  'MoQSession\.cpp|MoQForwarder\.cpp'
+  'MoQSession\.cpp|MoQSubscriptionForwarder\.cpp'
   'AeadTokenCipher\.cpp|RecordLayer\.cpp|FizzServer|Fizz.*\.cpp'
   'QuicServer\.cpp|QuicTransport'
   'Acceptor\.cpp|ConnectionManager\.cpp'

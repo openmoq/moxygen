@@ -175,11 +175,11 @@ This abstraction allows moxygen to work with multiple QUIC implementations:
   - Creates `MoQSession` for each accepted connection
   - Based on Proxygen's HQServer infrastructure
 
-### Native QUIC via QuicWebTransport
+### Native QUIC via QuicWtSession
 
 For scenarios requiring direct QUIC transport without HTTP/3:
 
-- **QuicWebTransport**: Wraps mvfst (Meta's QUIC implementation) as a `WebTransport`
+- **QuicWtSession**: Wraps mvfst (Meta's QUIC implementation) as a `WebTransport`
 - Used internally by MoQClient/MoQServer
 - Enables native QUIC support without HTTP layer overhead
 
@@ -203,7 +203,7 @@ For scenarios requiring direct QUIC transport without HTTP/3:
 
 **Subscription Routing:**
 - Incoming `subscribe()` request looks up publishing session via namespace
-- Creates `MoQForwarder` to manage data flow
+- Creates `MoQSubscriptionForwarder` to manage data flow
 - Forwards subscription upstream if needed
 - Returns consumer that writes to downstream subscribers
 
@@ -212,9 +212,9 @@ For scenarios requiring direct QUIC transport without HTTP/3:
 - Future subscriptions are routed to this publisher
 - Supports multiple publishers for different tracks
 
-### MoQForwarder
+### MoQSubscriptionForwarder
 
-`MoQForwarder` is a **reusable component** for fan-out data forwarding:
+`MoQSubscriptionForwarder` is a **reusable component** for fan-out data forwarding:
 
 **Functionality:**
 - Implements `TrackConsumer` to receive data from upstream
@@ -236,10 +236,10 @@ For scenarios requiring direct QUIC transport without HTTP/3:
 
 **Use Outside Relay:**
 
-`MoQForwarder` can be used by publishers to multicast data. Subscribers are
+`MoQSubscriptionForwarder` can be used by publishers to multicast data. Subscribers are
 keyed by `SessionId`, which callers obtain from `MoQSession::sessionId()`:
 ```cpp
-auto forwarder = std::make_shared<MoQForwarder>(trackName);
+auto forwarder = std::make_shared<MoQSubscriptionForwarder>(trackName);
 // Add subscribers as they arrive
 forwarder->addSubscriber(session1->sessionId(), subscribeReq1, consumer1);
 forwarder->addSubscriber(session2->sessionId(), subscribeReq2, consumer2);

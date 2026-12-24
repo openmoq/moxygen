@@ -10,7 +10,7 @@
 ## What to Prioritize
 
 1. **C++20 & `folly::coro` Lifetime Safety**:
-   - Inspect coroutine suspension points (`co_await`, `co_yield`) for dangling references, raw pointers, or `this` captures that can outlive the owning `MoQSession`, `MoQRelay`, `MoQForwarder`, or `MoQCache` on session/track teardown or cancellation.
+   - Inspect coroutine suspension points (`co_await`, `co_yield`) for dangling references, raw pointers, or `this` captures that can outlive the owning `MoQSession`, `MoQRelay`, `MoQSubscriptionForwarder`, or `MoQCache` on session/track teardown or cancellation.
    - Check lambda captures scheduled onto `folly::Executor` / `folly::EventBase` for use-after-free hazards.
 
 2. **Threading & Performance (`**/*.{h,cpp}`)**:
@@ -25,7 +25,7 @@
    - Changes to `MoQSession`, `MoQRelaySession`, `MoQFramer`, or `MoQCodec` need tests in `moxygen/test` covering each version they affect.
 
 4. **Fork & Downstream Consistency**:
-   - **moqx (`https://github.com/openmoq/moqx`)** forks `MoQRelay` and `MoQCache` and builds on `MoQForwarder`. A behavior change in `moxygen/relay/**` or in the `Publisher`, `Subscriber`, or `TrackConsumer` interfaces should say whether moqx needs the same change.
+   - **moqx (`https://github.com/openmoq/moqx`)** forks `MoQRelay` and `MoQCache` and builds on `MoQSubscriptionForwarder`. A behavior change in `moxygen/relay/**` or in the `Publisher`, `Subscriber`, or `TrackConsumer` interfaces should say whether moqx needs the same change.
    - Changes to upstream-owned code should go upstream when possible; the PR description should say why one lands here first (`.github/CONTRIBUTING.md`).
    - Workflows prefixed `omoq-` belong to this fork (`openmoq/README.md`); the others come from upstream. PR builds run without secrets.
    - `standalone/` is the fork's CMake build; `standalone/patches/<dep>/` patches third-party dependencies.

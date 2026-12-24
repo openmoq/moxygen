@@ -28,7 +28,7 @@ reviews:
         inference from the diff, and flag a change that contradicts one without
         updating it.
         - ARCHITECTURE.md — the Publisher/Subscriber and TrackConsumer APIs,
-          MoQSession, MoQRelay, MoQForwarder, MoQCache, executors, the
+          MoQSession, MoQRelay, MoQSubscriptionForwarder, MoQCache, executors, the
           threading model, and version negotiation.
         - .github/CONTRIBUTING.md — PR scope, review, CI and branch
           conventions for this fork.
@@ -48,10 +48,10 @@ reviews:
         moxygen <sha>") merge the upstream branch into main. Picoquic sync PRs
         (branches sync-picoquic/<sha>) only move the picoquic pin. Summarize what upstream changed rather than
         reviewing upstream code for style. Call out changes to
-        moxygen/relay/MoQRelay.*, MoQCache.* and MoQForwarder.*, and to the
+        moxygen/relay/MoQRelay.*, MoQCache.* and MoQSubscriptionForwarder.*, and to the
         Publisher, Subscriber and TrackConsumer interfaces: moqx
         (https://github.com/openmoq/moqx) forks MoQRelay and MoQCache as
-        MoqxRelay and MoqxCache and builds on MoQForwarder, so those changes
+        MoqxRelay and MoqxCache and builds on MoQSubscriptionForwarder, so those changes
         may need a matching port there.
 
         A sync PR must not drop fork code. main is often ahead of upstream,
@@ -106,7 +106,7 @@ reviews:
       instructions: |
         Read the Relay and Forwarding and Threading Model sections of
         ARCHITECTURE.md before judging this code. moqx forks MoQRelay and
-        MoQCache and builds on MoQForwarder, so a behavior change here should
+        MoQCache and builds on MoQSubscriptionForwarder, so a behavior change here should
         say whether moqx needs the same change.
 
     - path: "moxygen/openmoq/transport/pico/**"

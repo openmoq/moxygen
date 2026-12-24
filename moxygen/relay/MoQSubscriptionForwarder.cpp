@@ -4,7 +4,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "moxygen/relay/MoQForwarder.h"
+#include "moxygen/relay/MoQSubscriptionForwarder.h"
 #include <folly/futures/Future.h>
 #include <folly/logging/xlog.h>
 #include "moxygen/FillFetch.h"
@@ -34,8 +34,8 @@ bool isSoftError(const MoQPublishError& err) {
 // Template implementations
 
 template <typename Fn>
-folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::forEachSubscriber(
-    Fn&& fn) {
+folly::Expected<folly::Unit, MoQPublishError>
+MoQSubscriptionForwarder::forEachSubscriber(Fn&& fn) {
   for (auto subscriberIt = subscribers_.begin();
        subscriberIt != subscribers_.end();) {
     // Copy and pre-advance so fn can retire this subscriber.
@@ -53,7 +53,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::forEachSubscriber(
 
 template <typename Fn>
 folly::Expected<folly::Unit, MoQPublishError>
-MoQForwarder::SubgroupForwarder::forEachSubscriberSubgroup(
+MoQSubscriptionForwarder::SubgroupForwarder::forEachSubscriberSubgroup(
     Fn&& fn,
     std::optional<uint64_t> newObjectID,
     const std::string& callsite,
@@ -151,7 +151,8 @@ MoQForwarder::SubgroupForwarder::forEachSubscriberSubgroup(
   return folly::unit;
 }
 
-bool MoQForwarder::SubgroupForwarder::subscriberMayAcceptLaterObject() const {
+bool MoQSubscriptionForwarder::SubgroupForwarder::
+    subscriberMayAcceptLaterObject() const {
   if (!forwarder_ || !lastObjectId_) {
     return false;
   }
@@ -170,14 +171,14 @@ bool MoQForwarder::SubgroupForwarder::subscriberMayAcceptLaterObject() const {
   return false;
 }
 
-// MoQForwarder implementation
+// MoQSubscriptionForwarder implementation
 
-MoQForwarder::MoQForwarder(
+MoQSubscriptionForwarder::MoQSubscriptionForwarder(
     FullTrackName ftn,
     std::optional<AbsoluteLocation> largest)
     : fullTrackName_(std::move(ftn)), largest_(std::move(largest)) {}
 
-MoQForwarder::~MoQForwarder() {
+MoQSubscriptionForwarder::~MoQSubscriptionForwarder() {
   std::vector<std::pair<std::shared_ptr<TrackConsumer>, RequestID>> waiting;
   if (pendingPublishDone_) {
     for (const auto& [_, sub] : subscribers_) {
@@ -204,12 +205,12 @@ MoQForwarder::~MoQForwarder() {
   }
 }
 
-void MoQForwarder::setDeliveryTimeout(uint64_t timeout) {
+void MoQSubscriptionForwarder::setDeliveryTimeout(uint64_t timeout) {
   extensions_.insertMutableExtension(
       Extension{kDeliveryTimeoutExtensionType, timeout});
 }
 
-void MoQForwarder::setExtensions(Extensions extensions) {
+void MoQSubscriptionForwarder::setExtensions(Extensions extensions) {
   extensions_ = std::move(extensions);
   auto groupOrder = getPublisherGroupOrder(extensions_);
   if (groupOrder) {
@@ -222,15 +223,16 @@ void MoQForwarder::setExtensions(Extensions extensions) {
   }
 }
 
-void MoQForwarder::setLargest(AbsoluteLocation largest) {
+void MoQSubscriptionForwarder::setLargest(AbsoluteLocation largest) {
   largest_ = largest;
 }
 
-void MoQForwarder::setCallback(std::shared_ptr<Callback> callback) {
+void MoQSubscriptionForwarder::setCallback(std::shared_ptr<Callback> callback) {
   callback_ = std::move(callback);
 }
 
-std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
+std::shared_ptr<MoQSubscriptionForwarder::Subscriber>
+MoQSubscriptionForwarder::addSubscriber(
     SessionId sessionId,
     const SubscribeRequest& subReq,
     std::shared_ptr<TrackConsumer> consumer) {
@@ -242,7 +244,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
   const TrackAlias trackAlias(subReq.requestID.value);
   XCHECK(consumer);
   consumer->setTrackAlias(trackAlias);
-  auto subscriber = std::make_shared<MoQForwarder::Subscriber>(
+  auto subscriber = std::make_shared<MoQSubscriptionForwarder::Subscriber>(
       *this,
       SubscribeOk{
           subReq.requestID,
@@ -276,15 +278,14 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
   return it->second;
 }
 
-std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
-    SessionId sessionId,
-    bool forward) {
+std::shared_ptr<MoQSubscriptionForwarder::Subscriber>
+MoQSubscriptionForwarder::addSubscriber(SessionId sessionId, bool forward) {
   if (draining_) {
     XLOG(ERR) << "addSubscriber called on draining track";
     return nullptr;
   }
   applyFulfilledLargest();
-  auto subscriber = std::make_shared<MoQForwarder::Subscriber>(
+  auto subscriber = std::make_shared<MoQSubscriptionForwarder::Subscriber>(
       *this,
       SubscribeOk{
           RequestID(0),
@@ -305,7 +306,8 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
   return it->second;
 }
 
-std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
+std::shared_ptr<MoQSubscriptionForwarder::Subscriber>
+MoQSubscriptionForwarder::addSubscriber(
     SessionId sessionId,
     bool forward,
     std::shared_ptr<TrackConsumer> consumer,
@@ -315,7 +317,7 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
     return nullptr;
   }
   applyFulfilledLargest();
-  auto subscriber = std::make_shared<MoQForwarder::Subscriber>(
+  auto subscriber = std::make_shared<MoQSubscriptionForwarder::Subscriber>(
       *this,
       SubscribeOk{
           RequestID(0),
@@ -341,7 +343,8 @@ std::shared_ptr<MoQForwarder::Subscriber> MoQForwarder::addSubscriber(
   return it->second;
 }
 
-folly::Expected<SubscribeRange, FetchError> MoQForwarder::resolveJoiningFetch(
+folly::Expected<SubscribeRange, FetchError>
+MoQSubscriptionForwarder::resolveJoiningFetch(
     SessionId sessionId,
     const JoiningFetch& joining) {
   // A reply that completed but was not applied yet can raise joiningLocation.
@@ -404,7 +407,7 @@ folly::Expected<SubscribeRange, FetchError> MoQForwarder::resolveJoiningFetch(
       {largest.group, largest.object + 1}};
 }
 
-void MoQForwarder::drainSubscriber(
+void MoQSubscriptionForwarder::drainSubscriber(
     SessionId sessionId,
     PublishDone pubDone,
     const std::string& callsite) {
@@ -443,7 +446,7 @@ void MoQForwarder::drainSubscriber(
              << subscriber->subgroups.size() << " open subgroups";
 }
 
-void MoQForwarder::removeSubscriber(
+void MoQSubscriptionForwarder::removeSubscriber(
     SessionId sessionId,
     std::optional<PublishDone> pubDone,
     const std::string& callsite) {
@@ -457,7 +460,7 @@ void MoQForwarder::removeSubscriber(
   removeSubscriberIt(subIt, std::move(pubDone), callsite);
 }
 
-void MoQForwarder::checkAndFireOnEmpty() {
+void MoQSubscriptionForwarder::checkAndFireOnEmpty() {
   if (pendingPublishDone_ && subgroups_.empty()) {
     OnEmptyGuard guard(this);
     auto done = std::exchange(pendingPublishDone_, std::nullopt);
@@ -480,7 +483,7 @@ void MoQForwarder::checkAndFireOnEmpty() {
   }
 }
 
-void MoQForwarder::removeSubscriberIt(
+void MoQSubscriptionForwarder::removeSubscriberIt(
     SubscriberMap::iterator subIt,
     std::optional<PublishDone> pubDone,
     const std::string& callsite) {
@@ -521,7 +524,7 @@ void MoQForwarder::removeSubscriberIt(
   checkAndFireOnEmpty();
 }
 
-void MoQForwarder::replaceSubscriber(
+void MoQSubscriptionForwarder::replaceSubscriber(
     SubscriberMap::iterator subIt,
     std::shared_ptr<Subscriber> subscriber) {
   OnEmptyGuard guard(this);
@@ -550,7 +553,7 @@ void MoQForwarder::replaceSubscriber(
   }
 }
 
-void MoQForwarder::updateLargest(uint64_t group, uint64_t object) {
+void MoQSubscriptionForwarder::updateLargest(uint64_t group, uint64_t object) {
   AbsoluteLocation now{group, object};
   if (!largest_ || now > *largest_) {
     // Clear any outstanding NEW_GROUP_REQUEST once the upstream group advances.
@@ -562,7 +565,7 @@ void MoQForwarder::updateLargest(uint64_t group, uint64_t object) {
   }
 }
 
-bool MoQForwarder::checkRange(const Subscriber& sub) {
+bool MoQSubscriptionForwarder::checkRange(const Subscriber& sub) {
   XCHECK(largest_);
   if (*largest_ < sub.range.start) {
     // future
@@ -572,7 +575,7 @@ bool MoQForwarder::checkRange(const Subscriber& sub) {
   return !checkPastEnd(sub);
 }
 
-bool MoQForwarder::checkObjectRange(
+bool MoQSubscriptionForwarder::checkObjectRange(
     const Subscriber& sub,
     AbsoluteLocation location) {
   XCHECK(largest_);
@@ -582,7 +585,7 @@ bool MoQForwarder::checkObjectRange(
   return !checkPastEnd(sub);
 }
 
-bool MoQForwarder::checkPastEnd(const Subscriber& sub) {
+bool MoQSubscriptionForwarder::checkPastEnd(const Subscriber& sub) {
   XCHECK(largest_);
   if (*largest_ > sub.range.end) {
     XLOG(DBG4) << "removeSubscriber from checkPastEnd";
@@ -599,7 +602,7 @@ bool MoQForwarder::checkPastEnd(const Subscriber& sub) {
   return false;
 }
 
-void MoQForwarder::removeSubscriberOnError(
+void MoQSubscriptionForwarder::removeSubscriberOnError(
     const Subscriber& sub,
     const MoQPublishError& err,
     const std::string& callsite) {
@@ -615,7 +618,7 @@ void MoQForwarder::removeSubscriberOnError(
       callsite);
 }
 
-void MoQForwarder::handleSubgroupError(
+void MoQSubscriptionForwarder::handleSubgroupError(
     Subscriber& sub,
     const SubgroupIdentifier& subgroupId,
     const MoQPublishError& err,
@@ -642,13 +645,13 @@ void MoQForwarder::handleSubgroupError(
   }
 }
 
-folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::setTrackAlias(
-    TrackAlias) {
+folly::Expected<folly::Unit, MoQPublishError>
+MoQSubscriptionForwarder::setTrackAlias(TrackAlias) {
   return folly::unit;
 }
 
 folly::Expected<std::shared_ptr<SubgroupConsumer>, MoQPublishError>
-MoQForwarder::beginSubgroup(
+MoQSubscriptionForwarder::beginSubgroup(
     uint64_t groupID,
     uint64_t subgroupID,
     Priority priority,
@@ -657,25 +660,27 @@ MoQForwarder::beginSubgroup(
       groupID, subgroupID, priority, options, /*cacheInterest=*/false);
 }
 
-folly::
-    Expected<std::shared_ptr<MoQForwarder::SubgroupForwarder>, MoQPublishError>
-    MoQForwarder::beginSubgroupWithCacheInterest(
-        uint64_t groupID,
-        uint64_t subgroupID,
-        Priority priority,
-        BeginSubgroupOptions options) {
+folly::Expected<
+    std::shared_ptr<MoQSubscriptionForwarder::SubgroupForwarder>,
+    MoQPublishError>
+MoQSubscriptionForwarder::beginSubgroupWithCacheInterest(
+    uint64_t groupID,
+    uint64_t subgroupID,
+    Priority priority,
+    BeginSubgroupOptions options) {
   return beginSubgroupImpl(
       groupID, subgroupID, priority, options, /*cacheInterest=*/true);
 }
 
-folly::
-    Expected<std::shared_ptr<MoQForwarder::SubgroupForwarder>, MoQPublishError>
-    MoQForwarder::beginSubgroupImpl(
-        uint64_t groupID,
-        uint64_t subgroupID,
-        Priority priority,
-        BeginSubgroupOptions options,
-        bool cacheInterest) {
+folly::Expected<
+    std::shared_ptr<MoQSubscriptionForwarder::SubgroupForwarder>,
+    MoQPublishError>
+MoQSubscriptionForwarder::beginSubgroupImpl(
+    uint64_t groupID,
+    uint64_t subgroupID,
+    Priority priority,
+    BeginSubgroupOptions options,
+    bool cacheInterest) {
   OnEmptyGuard guard(this);
   updateLargest(groupID, 0);
   SubgroupIdentifier subgroupIdentifier({groupID, subgroupID});
@@ -783,11 +788,12 @@ folly::
 }
 
 folly::Expected<folly::SemiFuture<folly::Unit>, MoQPublishError>
-MoQForwarder::awaitStreamCredit() {
+MoQSubscriptionForwarder::awaitStreamCredit() {
   return folly::makeSemiFuture();
 }
 
-folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::objectStream(
+folly::Expected<folly::Unit, MoQPublishError>
+MoQSubscriptionForwarder::objectStream(
     const ObjectHeader& header,
     Payload payload,
     bool lastInGroup) {
@@ -807,7 +813,8 @@ folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::objectStream(
   });
 }
 
-folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::datagram(
+folly::Expected<folly::Unit, MoQPublishError>
+MoQSubscriptionForwarder::datagram(
     const ObjectHeader& header,
     Payload payload,
     bool lastInGroup) {
@@ -827,8 +834,8 @@ folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::datagram(
   });
 }
 
-folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::publishDone(
-    PublishDone pubDone) {
+folly::Expected<folly::Unit, MoQPublishError>
+MoQSubscriptionForwarder::publishDone(PublishDone pubDone) {
   XLOG(DBG1) << __func__ << " pubDone reason=" << pubDone.reasonPhrase;
   OnEmptyGuard guard(this);
   draining_ = true;
@@ -849,7 +856,7 @@ folly::Expected<folly::Unit, MoQPublishError> MoQForwarder::publishDone(
   return folly::unit;
 }
 
-void MoQForwarder::drainSubscribers(const PublishDone& pubDone) {
+void MoQSubscriptionForwarder::drainSubscribers(const PublishDone& pubDone) {
   forEachSubscriber([&](const std::shared_ptr<Subscriber>& sub) {
     drainSubscriber(
         sub->sessionId,
@@ -862,7 +869,7 @@ void MoQForwarder::drainSubscribers(const PublishDone& pubDone) {
   });
 }
 
-void MoQForwarder::addForwardingSubscriber() {
+void MoQSubscriptionForwarder::addForwardingSubscriber() {
   if (forwardingSubscribers_++ == 0) {
     refusedUpstream_ = false;
     if (callback_) {
@@ -873,7 +880,7 @@ void MoQForwarder::addForwardingSubscriber() {
   }
 }
 
-void MoQForwarder::addForwardingSubscriber(Subscriber& subscriber) {
+void MoQSubscriptionForwarder::addForwardingSubscriber(Subscriber& subscriber) {
   // Marked before the resume fires, because the callback can apply its reply
   // before it returns.
   subscriber.awaitingResume = true;
@@ -881,19 +888,20 @@ void MoQForwarder::addForwardingSubscriber(Subscriber& subscriber) {
   subscriber.awaitingResume = !pendingResumes_.empty();
 }
 
-void MoQForwarder::renewForwarding() {
+void MoQSubscriptionForwarder::renewForwarding() {
   if (std::exchange(refusedUpstream_, false) && callback_) {
     fireForwardChanged(true);
   }
 }
 
-MoQForwarder::LargestPromise MoQForwarder::addPendingLargest() {
+MoQSubscriptionForwarder::LargestPromise
+MoQSubscriptionForwarder::addPendingLargest() {
   auto state = std::make_shared<LargestPromise::State>();
   pendingResumes_.push_back({.reply = state, .largestBeforeResume = largest_});
   return LargestPromise(std::move(state));
 }
 
-void MoQForwarder::fireForwardChanged(bool forward) {
+void MoQSubscriptionForwarder::fireForwardChanged(bool forward) {
   LargestPromise largest;
   if (forward) {
     largest = addPendingLargest();
@@ -901,7 +909,7 @@ void MoQForwarder::fireForwardChanged(bool forward) {
   callback_->forwardChanged(this, forward, std::move(largest));
 }
 
-void MoQForwarder::applyFulfilledLargest() {
+void MoQSubscriptionForwarder::applyFulfilledLargest() {
   std::optional<AbsoluteLocation> replyLargest;
   auto applied = std::erase_if(pendingResumes_, [&](const auto& pending) {
     if (!pending.reply->isFulfilled()) {
@@ -940,7 +948,7 @@ void MoQForwarder::applyFulfilledLargest() {
 }
 
 std::optional<folly::SemiFuture<folly::Unit>>
-MoQForwarder::joiningLocationReady(const Subscriber& subscriber) {
+MoQSubscriptionForwarder::joiningLocationReady(const Subscriber& subscriber) {
   applyFulfilledLargest();
   if (!subscriber.awaitingResume) {
     return std::nullopt;
@@ -948,13 +956,14 @@ MoQForwarder::joiningLocationReady(const Subscriber& subscriber) {
   return pendingResumesReady();
 }
 
-std::optional<folly::SemiFuture<folly::Unit>> MoQForwarder::largestReady() {
+std::optional<folly::SemiFuture<folly::Unit>>
+MoQSubscriptionForwarder::largestReady() {
   applyFulfilledLargest();
   return pendingResumesReady();
 }
 
 std::optional<folly::SemiFuture<folly::Unit>>
-MoQForwarder::pendingResumesReady() {
+MoQSubscriptionForwarder::pendingResumesReady() {
   if (pendingResumes_.empty()) {
     return std::nullopt;
   }
@@ -967,13 +976,13 @@ MoQForwarder::pendingResumesReady() {
   return folly::collectAll(std::move(ready)).unit();
 }
 
-void MoQForwarder::removeForwardingSubscriber() {
+void MoQSubscriptionForwarder::removeForwardingSubscriber() {
   if (--forwardingSubscribers_ == 0 && callback_) {
     fireForwardChanged(false);
   }
 }
 
-void MoQForwarder::tryProcessNewGroupRequest(
+void MoQSubscriptionForwarder::tryProcessNewGroupRequest(
     const Parameters& params,
     bool fire) {
   auto value =
@@ -1002,14 +1011,14 @@ void MoQForwarder::tryProcessNewGroupRequest(
   }
 }
 
-Payload MoQForwarder::maybeClone(const Payload& payload) {
+Payload MoQSubscriptionForwarder::maybeClone(const Payload& payload) {
   return payload ? payload->clone() : nullptr;
 }
 
-// MoQForwarder::Subscriber implementation
+// MoQSubscriptionForwarder::Subscriber implementation
 
-MoQForwarder::Subscriber::Subscriber(
-    MoQForwarder& f,
+MoQSubscriptionForwarder::Subscriber::Subscriber(
+    MoQSubscriptionForwarder& f,
     SubscribeOk ok,
     SessionId sessId,
     RequestID sid,
@@ -1028,13 +1037,14 @@ MoQForwarder::Subscriber::Subscriber(
   }
 }
 
-void MoQForwarder::Subscriber::setPublisherGroupOrder(
+void MoQSubscriptionForwarder::Subscriber::setPublisherGroupOrder(
     GroupOrder pubGroupOrder) {
   subscribeOk_->groupOrder =
       MoQSession::resolveGroupOrder(pubGroupOrder, groupOrder);
 }
 
-void MoQForwarder::Subscriber::updateLargest(AbsoluteLocation largest) {
+void MoQSubscriptionForwarder::Subscriber::updateLargest(
+    AbsoluteLocation largest) {
   subscribeOk_->largest = largest;
   if (shouldForward) {
     joiningLocation = largest;
@@ -1042,7 +1052,7 @@ void MoQForwarder::Subscriber::updateLargest(AbsoluteLocation largest) {
   resolveStart(largest);
 }
 
-void MoQForwarder::Subscriber::resolveStart(
+void MoQSubscriptionForwarder::Subscriber::resolveStart(
     std::optional<AbsoluteLocation> largest) {
   // Such a filter is open-ended, so the later start cannot pass the end.
   if (filter.needsLargest()) {
@@ -1050,7 +1060,8 @@ void MoQForwarder::Subscriber::resolveStart(
   }
 }
 
-void MoQForwarder::Subscriber::setExtensions(Extensions extensions) {
+void MoQSubscriptionForwarder::Subscriber::setExtensions(
+    Extensions extensions) {
   subscribeOk_->extensions = std::move(extensions);
   auto publisherGroupOrder = getPublisherGroupOrder(*subscribeOk_);
   if (publisherGroupOrder) {
@@ -1059,7 +1070,7 @@ void MoQForwarder::Subscriber::setExtensions(Extensions extensions) {
   }
 }
 
-PublishRequest MoQForwarder::Subscriber::getPublishRequest() const {
+PublishRequest MoQSubscriptionForwarder::Subscriber::getPublishRequest() const {
   return PublishRequest{
       RequestID(0),
       forwarder->fullTrackName(),
@@ -1070,7 +1081,8 @@ PublishRequest MoQForwarder::Subscriber::getPublishRequest() const {
       forwarder->extensions()};
 }
 
-void MoQForwarder::Subscriber::setParam(const TrackRequestParameter& param) {
+void MoQSubscriptionForwarder::Subscriber::setParam(
+    const TrackRequestParameter& param) {
   for (size_t i = 0; i < subscribeOk_->params.size(); i++) {
     const auto& existingParam = subscribeOk_->params.at(i);
     if (existingParam.key == param.key) {
@@ -1086,7 +1098,7 @@ void MoQForwarder::Subscriber::setParam(const TrackRequestParameter& param) {
   }
 }
 
-void MoQForwarder::Subscriber::updateForwardState(bool newForward) {
+void MoQSubscriptionForwarder::Subscriber::updateForwardState(bool newForward) {
   XCHECK(forwarder);
   auto wasForwarding = shouldForward;
   shouldForward = newForward;
@@ -1101,7 +1113,7 @@ void MoQForwarder::Subscriber::updateForwardState(bool newForward) {
   }
 }
 
-void MoQForwarder::Subscriber::onPublishOk(const PublishOk& pubOk) {
+void MoQSubscriptionForwarder::Subscriber::onPublishOk(const PublishOk& pubOk) {
   if (!forwarder) {
     return;
   }
@@ -1121,7 +1133,8 @@ void MoQForwarder::Subscriber::onPublishOk(const PublishOk& pubOk) {
 }
 
 folly::coro::movable_task<folly::Expected<RequestOk, RequestError>>
-MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
+MoQSubscriptionForwarder::Subscriber::requestUpdate(
+    RequestUpdate requestUpdate) {
   // Validation:
   // - Start location can be updated
   // - End location can increase or decrease
@@ -1224,7 +1237,7 @@ MoQForwarder::Subscriber::requestUpdate(RequestUpdate requestUpdate) {
   co_return ok;
 }
 
-void MoQForwarder::Subscriber::requestFill(
+void MoQSubscriptionForwarder::Subscriber::requestFill(
     RequestID fillRequestID,
     const FillParameters& fill,
     std::optional<AbsoluteLocation> largest,
@@ -1248,7 +1261,8 @@ void MoQForwarder::Subscriber::requestFill(
       forwarder, trackConsumer, std::move(*fetch));
 }
 
-void MoQForwarder::Subscriber::unsubscribe(ResetStreamErrorCode /*code*/) {
+void MoQSubscriptionForwarder::Subscriber::unsubscribe(
+    ResetStreamErrorCode /*code*/) {
   XLOG(DBG4) << "unsubscribe sess=" << this;
   if (!forwarder) {
     return;
@@ -1259,17 +1273,17 @@ void MoQForwarder::Subscriber::unsubscribe(ResetStreamErrorCode /*code*/) {
   }
 }
 
-bool MoQForwarder::Subscriber::checkShouldForward() {
+bool MoQSubscriptionForwarder::Subscriber::checkShouldForward() {
   if (!shouldForward) {
     XLOG(DBG6) << "shouldForward is false of requestID " << requestID;
   }
   return shouldForward;
 }
 
-// MoQForwarder::SubgroupForwarder implementation
+// MoQSubscriptionForwarder::SubgroupForwarder implementation
 
-MoQForwarder::SubgroupForwarder::SubgroupForwarder(
-    MoQForwarder& forwarder,
+MoQSubscriptionForwarder::SubgroupForwarder::SubgroupForwarder(
+    MoQSubscriptionForwarder& forwarder,
     uint64_t group,
     uint64_t subgroup,
     Priority priority,
@@ -1279,7 +1293,7 @@ MoQForwarder::SubgroupForwarder::SubgroupForwarder(
       priority_(priority),
       options_(options) {}
 
-void MoQForwarder::SubgroupForwarder::detach() {
+void MoQSubscriptionForwarder::SubgroupForwarder::detach() {
   // Reset still-open subgroup consumers while subscribers are reachable: once
   // forwarder_ is null, forEachSubscriberSubgroup bails and a later reset() is
   // lost, leaving the consumer without its required terminal.
@@ -1294,7 +1308,7 @@ void MoQForwarder::SubgroupForwarder::detach() {
   forwarder_ = nullptr;
 }
 
-void MoQForwarder::SubgroupForwarder::updateLargest(
+void MoQSubscriptionForwarder::SubgroupForwarder::updateLargest(
     uint64_t group,
     uint64_t object) {
   if (forwarder_) {
@@ -1303,7 +1317,7 @@ void MoQForwarder::SubgroupForwarder::updateLargest(
   }
 }
 
-void MoQForwarder::countReceivedObject(uint64_t groupID) {
+void MoQSubscriptionForwarder::countReceivedObject(uint64_t groupID) {
   totalObjectsReceived_++;
   if (groupID != lastGroupSeen_) {
     lastGroupSeen_ = groupID;
@@ -1311,7 +1325,8 @@ void MoQForwarder::countReceivedObject(uint64_t groupID) {
   }
 }
 
-bool MoQForwarder::SubgroupForwarder::startsWithFirstObject(uint64_t objectID) {
+bool MoQSubscriptionForwarder::SubgroupForwarder::startsWithFirstObject(
+    uint64_t objectID) {
   if (!options_.beginsWithFirstObject) {
     return false;
   }
@@ -1322,7 +1337,8 @@ bool MoQForwarder::SubgroupForwarder::startsWithFirstObject(uint64_t objectID) {
 }
 
 TrackConsumer::BeginSubgroupOptions
-MoQForwarder::SubgroupForwarder::optionsForNewSubgroup(uint64_t objectID) {
+MoQSubscriptionForwarder::SubgroupForwarder::optionsForNewSubgroup(
+    uint64_t objectID) {
   auto options = options_;
   options.beginsWithFirstObject = startsWithFirstObject(objectID);
   if (options.subgroupIDFormat == SubgroupIDFormat::FirstObject &&
@@ -1335,7 +1351,7 @@ MoQForwarder::SubgroupForwarder::optionsForNewSubgroup(uint64_t objectID) {
   return options;
 }
 
-void MoQForwarder::SubgroupForwarder::closeSubgroupForSubscriber(
+void MoQSubscriptionForwarder::SubgroupForwarder::closeSubgroupForSubscriber(
     const std::shared_ptr<Subscriber>& sub,
     const std::string& callsite) {
   if (!sub->forwarder) {
@@ -1352,13 +1368,14 @@ void MoQForwarder::SubgroupForwarder::closeSubgroupForSubscriber(
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
-MoQForwarder::SubgroupForwarder::removeSubgroupAndCheckEmpty() {
+MoQSubscriptionForwarder::SubgroupForwarder::removeSubgroupAndCheckEmpty() {
   if (!forwarder_) {
     return folly::unit;
   }
   auto* forwarder = forwarder_;
   // Must detach before erasing: checkAndFireOnEmpty() can destroy the forwarder
-  // via onEmpty(), and ~MoQForwarder only detaches subgroups still in the map.
+  // via onEmpty(), and ~MoQSubscriptionForwarder only detaches subgroups still
+  // in the map.
   detach();
   forwarder->subgroups_.erase(identifier_);
   forwarder->checkAndFireOnEmpty();
@@ -1367,7 +1384,7 @@ MoQForwarder::SubgroupForwarder::removeSubgroupAndCheckEmpty() {
 
 template <typename T>
 folly::Expected<T, MoQPublishError>
-MoQForwarder::SubgroupForwarder::cleanupOnError(
+MoQSubscriptionForwarder::SubgroupForwarder::cleanupOnError(
     const folly::Expected<T, MoQPublishError>& result) {
   if (result.hasError()) {
     XLOG(DBG1) << "Removing subgroup after error: " << result.error().what();
@@ -1380,7 +1397,7 @@ MoQForwarder::SubgroupForwarder::cleanupOnError(
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
-MoQForwarder::SubgroupForwarder::object(
+MoQSubscriptionForwarder::SubgroupForwarder::object(
     uint64_t objectID,
     Payload payload,
     Extensions extensions,
@@ -1417,7 +1434,7 @@ MoQForwarder::SubgroupForwarder::object(
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
-MoQForwarder::SubgroupForwarder::beginObject(
+MoQSubscriptionForwarder::SubgroupForwarder::beginObject(
     uint64_t objectID,
     uint64_t length,
     Payload initialPayload,
@@ -1453,7 +1470,8 @@ MoQForwarder::SubgroupForwarder::beginObject(
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
-MoQForwarder::SubgroupForwarder::endOfGroup(uint64_t endOfGroupObjectID) {
+MoQSubscriptionForwarder::SubgroupForwarder::endOfGroup(
+    uint64_t endOfGroupObjectID) {
   OnEmptyGuard guard(forwarder_);
   if (currentObjectLength_) {
     return folly::makeUnexpected(MoQPublishError(
@@ -1480,7 +1498,7 @@ MoQForwarder::SubgroupForwarder::endOfGroup(uint64_t endOfGroupObjectID) {
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
-MoQForwarder::SubgroupForwarder::endOfTrackAndGroup(
+MoQSubscriptionForwarder::SubgroupForwarder::endOfTrackAndGroup(
     uint64_t endOfTrackObjectID) {
   OnEmptyGuard guard(forwarder_);
   if (currentObjectLength_) {
@@ -1512,7 +1530,7 @@ MoQForwarder::SubgroupForwarder::endOfTrackAndGroup(
 }
 
 folly::Expected<folly::Unit, MoQPublishError>
-MoQForwarder::SubgroupForwarder::endOfSubgroup() {
+MoQSubscriptionForwarder::SubgroupForwarder::endOfSubgroup() {
   OnEmptyGuard guard(forwarder_);
   if (currentObjectLength_) {
     return folly::makeUnexpected(MoQPublishError(
@@ -1533,7 +1551,8 @@ MoQForwarder::SubgroupForwarder::endOfSubgroup() {
   return removeSubgroupAndCheckEmpty();
 }
 
-void MoQForwarder::SubgroupForwarder::reset(ResetStreamErrorCode error) {
+void MoQSubscriptionForwarder::SubgroupForwarder::reset(
+    ResetStreamErrorCode error) {
   OnEmptyGuard guard(forwarder_);
   forEachSubscriberSubgroup(
       [&](const std::shared_ptr<Subscriber>& sub,
@@ -1546,7 +1565,7 @@ void MoQForwarder::SubgroupForwarder::reset(ResetStreamErrorCode error) {
 }
 
 folly::Expected<ObjectPublishStatus, MoQPublishError>
-MoQForwarder::SubgroupForwarder::objectPayload(
+MoQSubscriptionForwarder::SubgroupForwarder::objectPayload(
     Payload payload,
     bool finSubgroup) {
   OnEmptyGuard guard(forwarder_);

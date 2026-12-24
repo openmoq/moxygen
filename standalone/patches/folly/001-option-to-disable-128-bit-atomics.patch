@@ -15,7 +15,7 @@ index 7c19bbf..19d9612 100644
  #cmakedefine FOLLY_HAVE_EXTRANDOM_SFMT19937 1
  #cmakedefine HAVE_VSNPRINTF_ERRORS 1
 diff --git a/cmake/folly-deps.cmake b/cmake/folly-deps.cmake
-index cc04a34..be335c8 100644
+index 38009d4..55dc994 100644
 --- a/cmake/folly-deps.cmake
 +++ b/cmake/folly-deps.cmake
 @@ -601,22 +601,40 @@ message(STATUS "Setting FOLLY_USE_SYMBOLIZER: ${FOLLY_USE_SYMBOLIZER}")
@@ -65,9 +65,9 @@ index cc04a34..be335c8 100644
    find_library(ATOMIC_LIBRARY NAMES libatomic.so.1 atomic)
    if (NOT ATOMIC_LIBRARY)
      set(ATOMIC_LIBRARY atomic)
-@@ -624,20 +642,9 @@ if (NOT FOLLY_CPP_ATOMIC_BUILTIN)
+@@ -627,21 +645,10 @@ if (NOT FOLLY_CPP_ATOMIC_BUILTIN)
+   cmake_push_check_state()
    list(APPEND CMAKE_REQUIRED_LIBRARIES ${ATOMIC_LIBRARY})
-   list(APPEND FOLLY_LINK_LIBRARIES ${ATOMIC_LIBRARY})
    check_cxx_source_compiles(
 -    "
 -    #include <atomic>
@@ -82,9 +82,10 @@ index cc04a34..be335c8 100644
 -      return a1++ + a2++ + a4++ + a8++ + unsigned(s.is_lock_free());
 -    }"
 -    FOLLY_CPP_ATOMIC_WITH_LIBATOMIC)
--  if (NOT FOLLY_CPP_ATOMIC_WITH_LIBATOMIC)
 +    "${FOLLY_ATOMIC_PROBE_SOURCE}"
 +    FOLLY_CPP_ATOMIC_WITH_LIBATOMIC${FOLLY_ATOMIC_PROBE_SUFFIX})
+   cmake_pop_check_state()
+-  if (NOT FOLLY_CPP_ATOMIC_WITH_LIBATOMIC)
 +  if (NOT FOLLY_CPP_ATOMIC_WITH_LIBATOMIC${FOLLY_ATOMIC_PROBE_SUFFIX})
      message(FATAL_ERROR "unable to link C++ std::atomic code: you may need \
        to install GNU libatomic")
