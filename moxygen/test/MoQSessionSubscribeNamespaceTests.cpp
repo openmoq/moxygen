@@ -152,6 +152,47 @@ CO_TEST_P_X(MoQSessionTest, SubscribeNamespaceDoneDeliversError) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
+// The transport does not report the code of a reset that arrives between reads.
+// The subscriber's handle still receives a cancel.
+CO_TEST_P_X(MoQSessionTest, ResetBetweenReadsCancelsSubscribeNamespace) {
+  co_await setupMoQSession();
+  EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
+      .WillOnce(
+          [](auto subNs,
+             auto) -> folly::coro::Task<Publisher::SubscribeNamespaceResult> {
+            co_return std::make_shared<MockSubscribeNamespaceHandle>(
+                SubscribeNamespaceOk(
+                    {.requestID = subNs.requestID,
+                     .requestSpecificParams = {}}));
+          });
+  auto clientHandle = std::make_shared<MockNamespacePublishHandle>();
+  auto res = co_await clientSession_->subscribeNamespace(
+      getSubscribeNamespace(), clientHandle);
+  CO_ASSERT_TRUE(res.hasValue());
+  co_await rescheduleN(10);
+
+  EXPECT_CALL(
+      *clientHandle,
+      subscribeNamespaceDone(
+          std::optional<ResetStreamErrorCode>(ResetStreamErrorCode::CANCELLED)));
+  uint64_t streamId = 0;
+  for (const auto& [id, _] : clientWt_->openLocalBidiStreams()) {
+    streamId = std::max(streamId, id);
+  }
+  auto response = clientWt_->readHandles.at(streamId);
+  // The first byte of a NAMESPACE completes the pending read.
+  response->writeStreamData(
+      folly::IOBuf::copyBuffer(
+          std::string(
+              1, static_cast<char>(folly::to_underlying(FrameType::NAMESPACE)))),
+      /*fin=*/false,
+      nullptr);
+  resetBetweenReads(*response, /*code=*/0x77);
+  co_await rescheduleN(10);
+  testing::Mock::VerifyAndClearExpectations(clientHandle.get());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
 CO_TEST_P_X(MoQSessionTest, SessionCloseEndsSubscribeNamespaceConsumer) {
   co_await setupMoQSession();
   EXPECT_CALL(*serverPublisher, subscribeNamespace(_, _))
