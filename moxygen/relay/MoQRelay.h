@@ -447,10 +447,6 @@ class MoQRelay : public std::enable_shared_from_this<MoQRelay>,
       MoQSubscriptionForwarder::LargestPromise largest = {},
       folly::Function<void(AbsoluteLocation)> onLargest = nullptr);
 
-  folly::coro::movable_task<void> doPublishForwardUpdate(
-      std::shared_ptr<Publisher::SubscriptionHandle> handle,
-      bool forward);
-
   folly::coro::movable_task<void> doNewGroupRequestUpdate(
       std::shared_ptr<Publisher::SubscriptionHandle> handle,
       uint64_t newGroupRequestValue);

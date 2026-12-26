@@ -1436,6 +1436,7 @@ struct PublishRequest {
   TrackRequestParameters params{FrameType::PUBLISH};
 };
 
+// Default forward, priority and filter values also replace those in PUBLISH.
 struct PublishOk {
   RequestID requestID;
   bool forward{true};

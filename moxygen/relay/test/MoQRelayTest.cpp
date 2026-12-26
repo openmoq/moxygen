@@ -7,7 +7,6 @@
 #include <folly/coro/Baton.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/EventBase.h>
-#include <folly/logging/LoggerDB.h>
 #include <folly/portability/GMock.h>
 #include <folly/portability/GTest.h>
 #include <moxygen/MoQTrackProperties.h>
@@ -2715,7 +2714,8 @@ TEST_F(MoQRelayTest, SubscriberOnPublishOkPostprocessing) {
   removeSession(subscriberSession);
 }
 
-TEST_F(MoQRelayTest, Draft22PublishPausesWithHandleUpdate) {
+// The session sends the REQUEST_UPDATE for the pause.
+TEST_F(MoQRelayTest, Draft22PublishPausesWithPublishOk) {
   auto publisherSession = createMockSession();
   ON_CALL(*publisherSession, getNegotiatedVersion())
       .WillByDefault(Return(kVersionDraft22));
@@ -2725,62 +2725,17 @@ TEST_F(MoQRelayTest, Draft22PublishPausesWithHandleUpdate) {
   publish.forward = true;
   auto handle = std::static_pointer_cast<MockSubscriptionHandle>(
       createMockSubscriptionHandle());
-  bool updateSent = false;
-  EXPECT_CALL(*handle, requestUpdateCalled)
-      .WillOnce([&](const RequestUpdate& update) {
-        EXPECT_EQ(update.forward, false);
-        EXPECT_FALSE(update.priority.has_value());
-        EXPECT_FALSE(update.filter.has_value());
-        updateSent = true;
-      });
-  EXPECT_CALL(*handle, requestUpdateResult).WillOnce(Return(RequestOk{}));
+  EXPECT_CALL(*handle, requestUpdateCalled).Times(0);
   auto result = withSessionContext(publisherSession, [&] {
     return relay_->publish(publisherSession, std::move(publish), handle);
   });
   ASSERT_TRUE(result.hasValue());
   exec_->drive();
-  EXPECT_TRUE(updateSent);
 
   const auto reply =
       folly::coro::blockingWait(std::move(result->reply), exec_.get());
   ASSERT_TRUE(reply.hasValue());
-
-  getOrCreateMockState(publisherSession)
-      ->publishConsumers.push_back(std::move(result->consumer));
-  removeSession(publisherSession);
-}
-
-TEST_F(MoQRelayTest, Draft22PublishForwardUpdateLogsException) {
-  auto publisherSession = createMockSession();
-  ON_CALL(*publisherSession, getNegotiatedVersion())
-      .WillByDefault(Return(kVersionDraft22));
-
-  PublishRequest publish;
-  publish.fullTrackName = kTestTrackName;
-  publish.forward = true;
-  auto handle = std::static_pointer_cast<MockSubscriptionHandle>(
-      createMockSubscriptionHandle());
-  EXPECT_CALL(*handle, requestUpdateCalled(_));
-  EXPECT_CALL(*handle, requestUpdateResult())
-      .WillOnce(Throw(std::runtime_error("forward update failure")));
-  auto result = withSessionContext(publisherSession, [&] {
-    return relay_->publish(publisherSession, std::move(publish), handle);
-  });
-  ASSERT_TRUE(result.hasValue());
-
-  testing::internal::CaptureStderr();
-  exec_->drive();
-  folly::LoggerDB::get().flushAllHandlers();
-  const auto output = testing::internal::GetCapturedStderr();
-  EXPECT_THAT(
-      output,
-      AllOf(
-          HasSubstr("PUBLISH forward update failed with exception:"),
-          HasSubstr("forward update failure")));
-
-  const auto reply =
-      folly::coro::blockingWait(std::move(result->reply), exec_.get());
-  ASSERT_TRUE(reply.hasValue());
+  EXPECT_FALSE(reply->forward);
 
   getOrCreateMockState(publisherSession)
       ->publishConsumers.push_back(std::move(result->consumer));
@@ -4494,6 +4449,45 @@ TEST_F(MoQRelayTracksTest, NewPublishCopiesSubscribeTracksParams) {
   }
 
   ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(subscriber.get()));
+  removeSession(subscriber);
+  removeSession(publisher);
+}
+
+TEST_F(MoQRelayTracksTest, SubscribeTracksFilterLimitsDeliveredGroups) {
+  auto subscriber = createV22Session();
+  auto publisher = createMockSession();
+  auto consumer = createMockConsumer();
+  EXPECT_CALL(*subscriber, publish(_, _))
+      .WillOnce([&](PublishRequest pub, auto) -> Subscriber::PublishResult {
+        PublishOk ok{.requestID = pub.requestID};
+        ok.params.setMajorVersion(22);
+        return Subscriber::PublishConsumerAndReplyTask{
+            consumer,
+            folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
+                std::move(ok))};
+      });
+  // The settings select groups 5 to 9.
+  doSubscribeTracks(
+      subscriber,
+      kTestNamespace,
+      /*tracksPublishHandle=*/nullptr,
+      makeSubscribeTracksSettings());
+  auto upstream = doPublish(publisher, kTestTrackName);
+  for (int i = 0; i < 5; i++) {
+    exec_->drive();
+  }
+
+  auto delivered = createMockSubgroupConsumer();
+  EXPECT_CALL(*delivered, object(0, _, _, _)).WillOnce(Return(folly::unit));
+  EXPECT_CALL(*consumer, beginSubgroup(4, _, _, _)).Times(0);
+  EXPECT_CALL(*consumer, beginSubgroup(6, _, _, _)).WillOnce(Return(delivered));
+  for (uint64_t group : {4, 6}) {
+    auto subgroup = upstream->beginSubgroup(group, 0, 0);
+    ASSERT_TRUE(subgroup.hasValue());
+    (*subgroup)->object(
+        0, test::makeBuf(10), noExtensions(), /*finSubgroup=*/true);
+  }
+
   removeSession(subscriber);
   removeSession(publisher);
 }
