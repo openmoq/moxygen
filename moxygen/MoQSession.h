@@ -238,12 +238,15 @@ class MoQSession : public Subscriber,
   const std::optional<SetupParameters>& getLocalSetupParams() const {
     return localSetupParams_;
   }
-  const std::optional<SetupParameters>& getPeerSetupParams() const {
+  // This and getMessageParameterExtensions are virtual so a mock session can
+  // report a peer without a SETUP exchange.
+  virtual const std::optional<SetupParameters>& getPeerSetupParams() const {
     return peerSetupParams_;
   }
   // The message parameters negotiated for this session; empty until both
   // SETUPs are known.
-  const MessageParameterExtensions& getMessageParameterExtensions() const {
+  virtual const MessageParameterExtensions& getMessageParameterExtensions()
+      const {
     return *messageParameterExtensions_;
   }
   // Accessor used by PublisherImpl and others
@@ -309,6 +312,8 @@ class MoQSession : public Subscriber,
       SessionCloseErrorCode error,
       folly::Optional<uint32_t> wtError = folly::none);
 
+  // Before SETUP completes this closes the session, except from the server's
+  // CLIENT_SETUP callbacks, where it is held until SETUP completes.
   void goaway(Goaway goaway) override;
 
   // Draft-18 request-stream GOAWAY (per-request migration): ask the peer to
@@ -498,6 +503,11 @@ class MoQSession : public Subscriber,
         return session_->wt_;
       }
       return nullptr;
+    }
+
+    // Whether a delivery timer that is already armed still applies.
+    virtual bool deliveryTimeoutEnabled() const {
+      return true;
     }
 
     std::optional<uint64_t> requestUniStream(
@@ -772,7 +782,7 @@ class MoQSession : public Subscriber,
   // Used to tease apart the control stream from subscribe namespace streams.
   folly::coro::movable_task<void> bidiStreamDemuxer(
       ReadHandleRef readHandle,
-      proxygen::WebTransport::StreamWriteHandle* writeHandle) noexcept;
+      std::shared_ptr<BidiStreamControl> control) noexcept;
 
   struct BidiStreamConfig {
     std::vector<FrameType> allowedFrames;
@@ -993,7 +1003,6 @@ class MoQSession : public Subscriber,
 
   std::shared_ptr<BidiStreamControl> makeBidiStreamControl(
       proxygen::WebTransport::StreamWriteHandle* writeHandle,
-      bool finIsCancellation,
       MoQFrameWriter writer);
   // makeReplyContext for a non-null control, without its write-handle check.
   std::shared_ptr<ReplyContext> makeBidiReplyContext(
@@ -1095,7 +1104,11 @@ class MoQSession : public Subscriber,
       const std::shared_ptr<JoiningDependency>& dependency);
 
   void fetchOk(const FetchOk& fetchOk, ReplyContext& replyContext);
-  void fetchError(const FetchError& fetchError, ReplyContext& replyContext);
+  // Pass the publisher if the FETCH already has one.
+  void fetchError(
+      const FetchError& fetchError,
+      ReplyContext& replyContext,
+      FetchPublisherImpl* fetchPublisher = nullptr);
   void fetchCancel(
       const FetchCancel& fetchCancel,
       const std::shared_ptr<BidiStreamControl>& control = nullptr);
@@ -1766,6 +1779,8 @@ class MoQSession : public Subscriber,
   bool setupComplete_{false};
   // Bidi streams that arrived before SETUP completed.
   TimedBatonWaiterList setupWaiters_;
+  bool inClientSetup_{false};
+  std::optional<Goaway> goawayAfterSetup_;
   bool peerControlStreamReceived_{false};
   struct BufferedUniStream {
     ReadHandleRef readHandle;

@@ -8,6 +8,8 @@
 #include <folly/portability/GTest.h>
 #include <moxygen/MoQLocation.h>
 
+#include <limits>
+
 using namespace moxygen;
 
 namespace {
@@ -251,6 +253,22 @@ TEST(LocationFilter, Resolve) {
     EXPECT_EQ(fetch.start, c.fetchStart) << "fetch start";
     EXPECT_EQ(fetch.end, c.fetchEnd) << "fetch end";
   }
+}
+
+// Group IDs use all 64 bits, so only the largest one caps the Next Group.
+TEST(LocationFilter, RelativeStartAtLargeGroups) {
+  constexpr uint64_t kMaxGroup = std::numeric_limits<uint64_t>::max();
+  auto start = [](uint64_t groupsBack, uint64_t largestGroup) {
+    return LocationFilter::relativeStart(groupsBack)
+        .resolve(AbsoluteLocation{largestGroup, 3}, /*isFetch=*/false)
+        .start;
+  };
+  EXPECT_EQ(
+      start(0, kEightByteLimit), (AbsoluteLocation{kEightByteLimit + 1, 0}));
+  EXPECT_EQ(start(0, kMaxGroup - 1), (AbsoluteLocation{kMaxGroup, 0}));
+  EXPECT_EQ(start(0, kMaxGroup), (AbsoluteLocation{kMaxGroup, 0}));
+  EXPECT_EQ(start(1, kMaxGroup), (AbsoluteLocation{kMaxGroup, 0}));
+  EXPECT_EQ(start(2, kMaxGroup), (AbsoluteLocation{kMaxGroup - 1, 0}));
 }
 
 TEST(LocationFilter, FromWireRejectsUndefinedType) {

@@ -1722,6 +1722,43 @@ CO_TEST_P_X(Draft18Test, DrainClosesSessionWhenEarlyCloseEndsLastFetch) {
   releaseHandler.post();
 }
 
+// The subscriber gets the FETCH_ERROR when the failed FETCH is the last request
+// of a draining session, and the session closes after it.
+CO_TEST_P_X(MoQSessionTest, DrainSendsFetchErrorBeforeClose) {
+  co_await setupMoQSession();
+  folly::coro::Baton serverSawFetch;
+  folly::coro::Baton releaseHandler;
+  expectFetch(
+      [&](Fetch fetch, auto /*pub*/) -> TaskFetchResult {
+        serverSawFetch.post();
+        co_await releaseHandler;
+        co_return folly::makeUnexpected(FetchError{
+            fetch.requestID, FetchErrorCode::DOES_NOT_EXIST, "no such track"});
+      },
+      FetchErrorCode::DOES_NOT_EXIST);
+  EXPECT_CALL(
+      *clientSubscriberStatsCallback_,
+      onFetchError(FetchErrorCode::DOES_NOT_EXIST));
+
+  auto fetchFut =
+      folly::coro::co_withExecutor(
+          &eventBase_,
+          clientSession_->fetch(getFetch({0, 0}, {0, 1}), fetchCallback_))
+          .start()
+          .via(&eventBase_);
+  co_await serverSawFetch;
+  serverSession_->drain();
+  EXPECT_FALSE(serverSession_->isClosed());
+
+  releaseHandler.post();
+  auto res = co_await std::move(fetchFut);
+  CO_ASSERT_TRUE(res.hasError());
+  EXPECT_EQ(res.error().errorCode, FetchErrorCode::DOES_NOT_EXIST);
+  EXPECT_EQ(res.error().reasonPhrase, "no such track");
+  co_await rescheduleN(5);
+  EXPECT_TRUE(serverSession_->isClosed());
+}
+
 // Draft 22 refuses a Joining FETCH; a fill replaces it.
 CO_TEST_P_X(Draft22Test, JoiningFetchRefused) {
   co_await setupMoQSession();
