@@ -155,7 +155,7 @@ void PicoQuicExecutor::drainTasks() {
 }
 
 void PicoQuicExecutor::processExpiredTimers(uint64_t currentTime) {
-  std::vector<quic::QuicTimerCallback *> expiredCallbacks;
+  std::vector<std::shared_ptr<Impl::TimerEntry>> expired;
 
   {
     std::lock_guard<std::mutex> lock(impl_->timerMutex_);
@@ -165,14 +165,18 @@ void PicoQuicExecutor::processExpiredTimers(uint64_t currentTime) {
       impl_->timers_.pop();
 
       if (!entry->cancelled) {
-        expiredCallbacks.push_back(entry->callback);
+        expired.push_back(std::move(entry));
       }
     }
   }
 
-  for (auto *callback : expiredCallbacks) {
+  for (auto& entry : expired) {
+    // An earlier callback in this batch can cancel or destroy this one.
+    if (entry->cancelled) {
+      continue;
+    }
     try {
-      callback->timeoutExpired();
+      entry->callback->timeoutExpired();
     } catch (const std::exception &ex) {
       XLOG(ERR) << "Exception in timer callback: " << ex.what();
     }
