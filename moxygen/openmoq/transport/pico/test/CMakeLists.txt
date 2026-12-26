@@ -18,6 +18,21 @@ moxygen_add_test(TARGET PicoWebTransportBaseTests
     testmain
 )
 
+moxygen_add_test(TARGET PicoFusionTests
+  PREFIX "PicoFusion"
+  SOURCES
+    PicoFusionTest.cpp
+  INCLUDES
+    ${picotls_SOURCE_DIR}/include
+  DEPENDS
+    openmoq_pico_base
+    testmain
+)
+target_compile_definitions(PicoFusionTests PRIVATE
+  PICOQUIC_TEST_CERTS="${picoquic_SOURCE_DIR}/certs"
+  $<$<BOOL:${MOXYGEN_PICO_FUSION}>:MOXYGEN_PICO_FUSION>
+)
+
 moxygen_add_test(TARGET MoQPicoQuicShardedServerTests
   PREFIX "MoQPicoQuicShardedServer"
   SOURCES

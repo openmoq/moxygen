@@ -12,6 +12,7 @@
 #include <moxygen/MoQSession.h>
 #include <moxygen/MoQVersions.h>
 #include <moxygen/openmoq/transport/pico/PicoConnectionContext.h>
+#include <moxygen/openmoq/transport/pico/PicoFusion.h>
 #include <moxygen/openmoq/transport/pico/PicoH3WebTransport.h>
 #include <moxygen/openmoq/transport/pico/PicoProtocolDispatcher.h>
 #include <pico_webtransport.h>
@@ -327,6 +328,7 @@ bool MoQPicoServerBase::createQuicContext() {
   // picoquic_create copies the seed but takes a non-const pointer.
   auto resetSeed = transportConfig_.resetSeed;
 
+  enablePicoFusion();
   uint64_t current_time = picoquic_current_time();
   quic_ = picoquic_create(
       kMaxConnections,

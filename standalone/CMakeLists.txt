@@ -92,6 +92,14 @@ option(MOXYGEN_USE_HABERDASHERY
 set(HABERDASHERY_REV "13b6e1d445cb70ef7c448b98ea14954a8ca40b63"
     CACHE STRING "haberdashery git revision")
 
+option(MOXYGEN_PICO_FUSION
+    "Use picotls's fusion engine for picoquic's AES-128-GCM (x86_64 only)" OFF)
+if(MOXYGEN_PICO_FUSION AND NOT (BUILD_PICOQUIC
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$"))
+    message(FATAL_ERROR
+        "MOXYGEN_PICO_FUSION needs BUILD_PICOQUIC and an x86_64 target")
+endif()
+
 # =============================================================================
 # Linking preferences
 # =============================================================================
@@ -624,6 +632,8 @@ if(BUILD_PICOQUIC)
         # so that picoquic-core and picotls libs are installed alongside moxygen.
         add_subdirectory(${picoquic_SOURCE_DIR} ${picoquic_BINARY_DIR})
     endif()
+    # For picotls_SOURCE_DIR, which the pico transport uses.
+    FetchContent_GetProperties(picotls)
 
     set(BUILD_TESTING ${_SAVED_BUILD_TESTING} CACHE BOOL "" FORCE)
 endif()
