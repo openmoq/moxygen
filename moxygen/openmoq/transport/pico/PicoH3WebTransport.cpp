@@ -274,7 +274,7 @@ void PicoH3WebTransport::onStreamData(
       if (ret != 0) {
         XLOG(ERR) << "Failed to parse WebTransport capsule: " << ret
                   << ", tearing down session";
-        onSessionCloseCommon(static_cast<uint32_t>(ret));
+        onPeerClose(static_cast<uint32_t>(ret));
         return;
       }
       if (capsule.h3_capsule.is_stored) {
@@ -283,13 +283,17 @@ void PicoH3WebTransport::onStreamData(
             capsuleType == picowt_capsule_drain_webtransport_session) {
           XLOG(DBG1) << "WebTransport session close/drain requested, error="
                      << capsule.error_code;
-          onSessionCloseCommon(capsule.error_code);
+          onPeerClose(capsule.error_code);
         } else {
           XLOG(DBG2) << "Unhandled WT capsule type: 0x" << std::hex
                      << capsuleType;
         }
       }
       picowt_release_capsule(&capsule);
+    }
+    if (fin) {
+      // A FIN without a close capsule is a close with error code 0.
+      onPeerClose(0);
     }
     return;
   }
@@ -302,6 +306,23 @@ void PicoH3WebTransport::onStreamData(
 
   // Delegate to base class common handler
   onStreamDataCommon(streamId, bytes, length, fin);
+}
+
+void PicoH3WebTransport::onPeerClose(uint32_t errorCode) {
+  XCHECK(controlStreamCtx_);
+  int ret = picoquic_add_to_stream_with_ctx(
+      cnx_,
+      controlStreamCtx_->stream_id,
+      nullptr,
+      0,
+      /*set_fin=*/1,
+      controlStreamCtx_);
+  if (ret == 0) {
+    controlStreamCtx_->ps.stream_state.is_fin_sent = 1;
+  } else {
+    XLOG(DBG1) << "Failed to finish control stream, error=" << ret;
+  }
+  onSessionCloseCommon(errorCode);
 }
 
 } // namespace moxygen

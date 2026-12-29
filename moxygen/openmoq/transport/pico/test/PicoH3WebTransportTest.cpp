@@ -43,6 +43,22 @@ class SessionCountingStats : public PicoQuicStatsCallback {
   int closed{0};
 };
 
+class SessionEndHandler : public proxygen::WebTransportHandler {
+ public:
+  void onNewUniStream(
+      proxygen::WebTransport::StreamReadHandle*) noexcept override {}
+  void onNewBidiStream(
+      proxygen::WebTransport::BidiStreamHandle) noexcept override {}
+  void onDatagrams(
+      std::vector<std::unique_ptr<folly::IOBuf>>) noexcept override {}
+  void onSessionEnd(folly::Optional<uint32_t> error) noexcept override {
+    ends.push_back(error);
+  }
+  void onSessionDrain() noexcept override {}
+
+  std::vector<folly::Optional<uint32_t>> ends;
+};
+
 } // namespace
 
 class PicoH3WebTransportTest : public Test {
@@ -94,6 +110,7 @@ class PicoH3WebTransportTest : public Test {
         controlStream_,
         folly::SocketAddress("127.0.0.1", 4433),
         peer);
+    sessionCtx_->webTransport->setHandler(&handler_);
     sessionCtx_->statsCallback = &stats_;
     controlStream_->path_callback = forwardToSession;
     controlStream_->path_callback_ctx = sessionCtx_;
@@ -126,6 +143,23 @@ class PicoH3WebTransportTest : public Test {
     return stream;
   }
 
+  void receiveOnControlStream(std::vector<uint8_t> bytes, bool fin) {
+    controlStream_->path_callback(
+        cnx_,
+        bytes.data(),
+        bytes.size(),
+        fin ? picohttp_callback_post_fin : picohttp_callback_post_data,
+        controlStream_,
+        controlStream_->path_callback_ctx);
+  }
+
+  // picoquic returns an error for data with a second FIN.
+  bool controlStreamFinished() {
+    uint8_t byte = 0;
+    return picoquic_add_to_stream(
+               cnx_, kControlStreamId, &byte, sizeof(byte), /*set_fin=*/1) != 0;
+  }
+
   static constexpr uint64_t kControlStreamId = 0;
 
   picoquic_quic_t* quic_{nullptr};
@@ -134,6 +168,7 @@ class PicoH3WebTransportTest : public Test {
   h3zero_stream_ctx_t* controlStream_{nullptr};
   PicoH3SessionContext* sessionCtx_{nullptr};
   SessionCountingStats stats_;
+  SessionEndHandler handler_;
 };
 
 // A new stream on the session gets the prefix's context, which the server
@@ -150,6 +185,20 @@ TEST_F(PicoH3WebTransportTest, FreeingSessionUnbindsStreamsThatSentNoData) {
   EXPECT_EQ(stats_.closed, 1);
   EXPECT_EQ(peerStream->path_callback, nullptr);
   EXPECT_EQ(peerStream->path_callback_ctx, nullptr);
+}
+
+TEST_F(PicoH3WebTransportTest, PeerCloseCapsuleFinishesControlStream) {
+  // CLOSE_WEBTRANSPORT_SESSION (0x2843), length 4, error code 7
+  receiveOnControlStream(
+      {0x68, 0x43, 0x04, 0x00, 0x00, 0x00, 0x07}, /*fin=*/false);
+  EXPECT_EQ(handler_.ends, std::vector<folly::Optional<uint32_t>>{7});
+  EXPECT_TRUE(controlStreamFinished());
+}
+
+TEST_F(PicoH3WebTransportTest, PeerFinEndsSessionAndFinishesControlStream) {
+  receiveOnControlStream({}, /*fin=*/true);
+  EXPECT_EQ(handler_.ends, std::vector<folly::Optional<uint32_t>>{0});
+  EXPECT_TRUE(controlStreamFinished());
 }
 
 } // namespace moxygen::test
