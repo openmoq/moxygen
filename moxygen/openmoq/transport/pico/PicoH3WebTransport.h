@@ -89,6 +89,9 @@ class PicoH3WebTransport : public PicoWebTransportBase {
       size_t length,
       bool fin);
 
+  // The peer can keep the connection open until the CONNECT stream finishes.
+  void onPeerClose(uint32_t errorCode);
+
   h3zero_callback_ctx_t* h3Ctx_;
   h3zero_stream_ctx_t* controlStreamCtx_;
 
