@@ -10,6 +10,7 @@
 #include "moxygen/mlog/FileMLogger.h"
 #include "moxygen/mlog/FileMLoggerFactory.h"
 #include "moxygen/moqtest/MoQTestServer.h"
+#include "moxygen/moqtest/Utils.h"
 #include "moxygen/samples/util/Utils.h"
 #include "moxygen/util/SignalHandler.h"
 
@@ -23,6 +24,10 @@ DEFINE_int32(port, 9999, "Port to listen on");
 DEFINE_bool(log, false, "Log to mlog file");
 DEFINE_string(mlog_path, kDefaultServerFilePath, "Path to mlog file.");
 DEFINE_string(relay_url, "", "Relay server URL to connect to");
+DEFINE_string(
+    ns_prefix,
+    "",
+    "Namespace tuples before moq-test-00, '/'-separated");
 DEFINE_int32(relay_connect_timeout, 1000, "Relay connect timeout (ms)");
 DEFINE_int32(
     relay_transaction_timeout,
@@ -56,6 +61,11 @@ DEFINE_bool(
     "With --include_timestamp_extension, map each object to its paced send "
     "time and send only corrections.");
 DEFINE_bool(
+    constant_publisher_priority,
+    false,
+    "Publish every group at the track's publisher priority instead of "
+    "alternating it by group parity.");
+DEFINE_bool(
     quic,
     true,
     "Listen on QUIC/WebTransport (UDP). May be combined with --qmux for "
@@ -81,6 +91,13 @@ int main(int argc, char** argv) {
             ? moxygen::MoQTestPublisher::TimestampMode::Mapping
             : moxygen::MoQTestPublisher::TimestampMode::Explicit);
   }
+  if (FLAGS_constant_publisher_priority) {
+    publisher->setPriorityMode(
+        moxygen::MoQTestPublisher::PriorityMode::Constant);
+  }
+  XLOG(INFO) << "Publisher priority: "
+             << (FLAGS_constant_publisher_priority ? "constant"
+                                                   : "alternating");
 
   auto server = std::make_shared<moxygen::MoQTestServer>(
       publisher, FLAGS_cert, FLAGS_key, FLAGS_versions);
@@ -120,7 +137,8 @@ int main(int argc, char** argv) {
             FLAGS_relay_url,
             FLAGS_relay_connect_timeout,
             FLAGS_relay_transaction_timeout,
-            transportType)) {
+            transportType,
+            moxygen::parseNsPrefix(FLAGS_ns_prefix))) {
       XLOG(ERR) << "Failed to start relay client";
       return 1;
     }

@@ -579,12 +579,16 @@ class StreamPublisherImpl
       bool endObject = false);
 
   void onStreamComplete(std::optional<ResetStreamErrorCode> resetError);
+  // Resets a stream whose FIN is written but still queued in the transport.
+  void resetAfterFin(ResetStreamErrorCode error);
 
   std::shared_ptr<MoQSession::PublisherImpl> publisher_{nullptr};
   bool streamComplete_{false};
   bool cancelled_{false}; // Reset by the session, not the caller
   std::optional<folly::CancellationCallback> cancelCallback_;
   proxygen::WebTransport::StreamWriteHandle* writeHandle_{nullptr};
+  uint64_t streamId_{0};
+  bool finWritten_{false};
   bool pendingFin_{false};
   // A fill reset while waiting for a stream finishes the reset once granted.
   std::optional<ResetStreamErrorCode> pendingReset_;
@@ -658,6 +662,8 @@ StreamPublisherImpl::StreamPublisherImpl(
                          << folly::to_underlying(errorCode);
               cancelled_ = true;
               this->reset(errorCode);
+            } else if (finWritten_ && publisher_->deliveryTimeoutEnabled()) {
+              resetAfterFin(errorCode);
             }
           });
       deliveryTimeoutActive_ = true;
@@ -744,7 +750,8 @@ void StreamPublisherImpl::setWriteHandle(
   MOQ_CHECK(!writeHandle_);
   MOQ_CHECK(writeHandle);
   writeHandle_ = writeHandle;
-  moqFrameWriter_.bindStream(writeHandle_->getID());
+  streamId_ = writeHandle_->getID();
+  moqFrameWriter_.bindStream(streamId_);
 
   cancelCallback_.emplace(writeHandle_->getCancelToken(), [this] {
     if (writeHandle_) {
@@ -905,6 +912,7 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
         std::exchange(heldObjects_, 0) + (endsDataObject ? 1 : 0));
     if (finStream) {
       moqFrameWriter_.reportStreamFin(MoQFrameObserver::Direction::Sent);
+      finWritten_ = true;
       // The stream is done, so there is nothing left to pace and no write
       // handle to await on.  Report success even if the transport is blocked.
       onStreamComplete(std::nullopt);
@@ -1203,6 +1211,31 @@ void StreamPublisherImpl::reset(ResetStreamErrorCode error) {
     }
   }
   onStreamComplete(error);
+}
+
+void StreamPublisherImpl::resetAfterFin(ResetStreamErrorCode error) {
+  finWritten_ = false;
+  auto* wt = publisher_ ? publisher_->getWebTransport() : nullptr;
+  if (!wt) {
+    return;
+  }
+  // Cancelled byte events can release the last reference.
+  auto self = shared_from_this();
+  deliveryTimer_->cancelAllTimers();
+  auto wireError = toWireResetStreamErrorCode(error, publisher_->getVersion());
+  // Fails once the transport has taken the FIN.
+  if (wt->resetStream(streamId_, wireError).hasError()) {
+    XLOG(DBG4) << "Delivery Timeout after FIN: stream gone id=" << streamId_
+               << " sgp=" << this;
+    return;
+  }
+  XLOG(DBG1) << "Delivery Timeout after FIN: reset id=" << streamId_
+             << " sgp=" << this;
+  MOQ_PUBLISHER_STATS(
+      publisher_->getPublisherStatsCallback(), onSubgroupReset, error);
+  counts().onReset(folly::to_underlying(error));
+  moqFrameWriter_.reportResetStream(
+      MoQFrameObserver::Direction::Sent, wireError);
 }
 
 folly::Expected<folly::SemiFuture<uint64_t>, MoQPublishError>
@@ -1896,6 +1929,10 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   bool shouldApplyDeliveryTimeout(uint64_t timeoutMs) const {
     return timeoutMs > 0 ||
         getDraftMajorVersion(session_->getNegotiatedVersion()) >= 18;
+  }
+
+  bool deliveryTimeoutEnabled() const override {
+    return deliveryTimeoutManager_.getEffectiveTimeout().has_value();
   }
 
   void onPublishOk(const PublishOk& publishOk) {
@@ -3906,13 +3943,11 @@ MoQFrameWriter MoQSession::makeStreamWriter(uint64_t streamID) const {
 
 std::shared_ptr<BidiStreamControl> MoQSession::makeBidiStreamControl(
     proxygen::WebTransport::StreamWriteHandle* writeHandle,
-    bool finIsCancellation,
     MoQFrameWriter writer) {
   return std::make_shared<BidiStreamControl>(
       writeHandle,
       cancellationSource_.getToken(),
       negotiatedVersion_,
-      finIsCancellation,
       egressTracker_,
       std::move(writer));
 }
@@ -3931,6 +3966,10 @@ void MoQSession::goaway(Goaway goaway) {
   if (!draining_) {
     // GOAWAY is a control message, which may only follow SETUP.
     if (!setupComplete_) {
+      if (inClientSetup_) {
+        goawayAfterSetup_ = std::move(goaway);
+        return;
+      }
       close(SessionCloseErrorCode::NO_ERROR);
       return;
     }
@@ -4456,6 +4495,16 @@ void MoQSession::onServerSetup(Setup serverSetup) {
 void MoQSession::onClientSetup(Setup clientSetup) {
   MOQ_CHECK(dir_ == MoQControlCodec::Direction::SERVER);
   XLOG(DBG1) << __func__ << " sess=" << this;
+  inClientSetup_ = true;
+  // Request streams wait for SETUP and resume on the executor, so this
+  // GOAWAY precedes every request.
+  auto sendGoawayAfterSetup = folly::makeGuard([this] {
+    inClientSetup_ = false;
+    auto held = std::exchange(goawayAfterSetup_, std::nullopt);
+    if (held && setupComplete_ && !closed_) {
+      goaway(std::move(*held));
+    }
+  });
 
   auto moqtImplementation = getMoQTImplementationIfPresent(clientSetup.params);
   if (moqtImplementation) {
@@ -4700,7 +4749,6 @@ folly::coro::movable_task<void> MoQSession::controlReadLoop(
     onIngress(std::move(initialData.data), fin);
   }
 
-  bool exceptionalExit = false;
   bool peerReset = false;
   std::optional<ResetStreamErrorCode> peerTerminationError;
   auto token = co_await folly::coro::co_current_cancellation_token;
@@ -4712,7 +4760,6 @@ folly::coro::movable_task<void> MoQSession::controlReadLoop(
     if (streamData.hasException()) {
       XLOG(DBG4) << folly::exceptionStr(streamData.exception())
                  << " id=" << streamId << " sess=" << this;
-      exceptionalExit = true;
       auto* wtEx =
           streamData.tryGetExceptionObject<proxygen::WebTransport::Exception>();
       peerReset = wtEx != nullptr;
@@ -4754,13 +4801,20 @@ folly::coro::movable_task<void> MoQSession::controlReadLoop(
   // suppressed during shutdown — cleanup() delivers the canonical error.
   // STOP_SENDING is handled via BidiStreamControl::writeCancelCb_.
   if (control && !token.isCancellationRequested() &&
-      !cancellationSource_.isCancellationRequested() &&
-      (exceptionalExit || fin)) {
+      !cancellationSource_.isCancellationRequested()) {
     control->setPeerClose(
-        exceptionalExit ? BidiStreamControl::PeerClose::Reset
-                        : BidiStreamControl::PeerClose::Fin);
-    if (exceptionalExit || control->finIsCancellation()) {
+        fin ? BidiStreamControl::PeerClose::Fin
+            : BidiStreamControl::PeerClose::Reset);
+    // A reset between reads does not report its code.
+    if (!fin && !peerTerminationError) {
+      peerTerminationError = ResetStreamErrorCode::CANCELLED;
+    }
+    if (!fin || control->finIsCancellation()) {
       control->firePeerTermination(peerTerminationError);
+    }
+    // A handler closes our half only after a request is parsed.
+    if (!control->requestID()) {
+      control->cancel(ResetStreamErrorCode::CANCELLED);
     }
     // Also reached from the peer-termination callback on STOP_SENDING, where
     // this loop exits under cancellation and skips the block.
@@ -4934,10 +4988,9 @@ MoQSession::SendRequestResult MoQSession::sendRequest(
     egressTracker_->write(
         *bidiStream->writeHandle, writeBuf.move(), /*fin=*/false);
     auto* cb = senderCallback ? senderCallback.get() : this;
-    auto control = makeBidiStreamControl(
-        bidiStream->writeHandle,
-        /*finIsCancellation=*/true,
-        std::move(writer));
+    auto control =
+        makeBidiStreamControl(bidiStream->writeHandle, std::move(writer));
+    control->setFinIsCancellation(true);
     control->setRequestID(requestID);
     auto codec = makeBidiCodec(
         cb,
@@ -7226,10 +7279,9 @@ folly::coro::movable_task<void> MoQSession::handleFetch(
     }
     auto* trackName = dependencyResult->get_pointer();
     if (!trackName) {
-      fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
       auto fetchErr = std::move(dependencyResult->error());
       fetchErr.requestID = requestID;
-      fetchError(fetchErr, *replyContext);
+      fetchError(fetchErr, *replyContext, fetchPublisher.get());
       co_return;
     }
     fetch.fullTrackName = std::move(*trackName);
@@ -7239,7 +7291,8 @@ folly::coro::movable_task<void> MoQSession::handleFetch(
     MOQ_SESSION_ERROR("Fetch Publisher killed");
     fetchError(
         {requestID, FetchErrorCode::INTERNAL_ERROR, "Fetch Failed"},
-        *replyContext);
+        *replyContext,
+        fetchPublisher.get());
     co_return;
   }
   auto fetchResult = co_await co_awaitTry(publishHandler_->fetch(
@@ -7253,17 +7306,6 @@ folly::coro::movable_task<void> MoQSession::handleFetch(
     }
     co_return;
   }
-  if (fetchResult.hasException() || fetchResult->hasError()) {
-    // We need to call reset() in order to ensure that the
-    // StreamPublisherImpl is destructed, otherwise there could be memory
-    // leaks, since the StreamPublisherImpl and the PublisherImpl hold
-    // references to each other. This doesn't actually reset the stream
-    // unless the user wrote something to it within the fetch handler,
-    // because the stream creation is deferred until the user actually
-    // writes something to a stream.
-    fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
-  }
-
   if (fetchResult.hasException()) {
     XLOG(ERR) << "Exception in Publisher callback ex="
               << fetchResult.exception().what();
@@ -7271,7 +7313,8 @@ folly::coro::movable_task<void> MoQSession::handleFetch(
         {requestID,
          FetchErrorCode::INTERNAL_ERROR,
          fetchResult.exception().what().toStdString()},
-        *replyContext);
+        *replyContext,
+        fetchPublisher.get());
     co_return;
   }
   auto* handle = fetchResult->get_pointer();
@@ -7280,7 +7323,7 @@ folly::coro::movable_task<void> MoQSession::handleFetch(
                << fetchResult->error().reasonPhrase;
     auto fetchErr = std::move(fetchResult->error());
     fetchErr.requestID = requestID; // In case app got it wrong
-    fetchError(fetchErr, *replyContext);
+    fetchError(fetchErr, *replyContext, fetchPublisher.get());
   } else {
     auto fetchHandle = std::move(*handle);
     auto fetchOkMsg = fetchHandle->fetchOk();
@@ -8805,22 +8848,28 @@ void MoQSession::fetchOk(const FetchOk& fetchOk, ReplyContext& replyContext) {
   replyContext.flush();
 }
 
-void MoQSession::fetchError(const FetchError& fetchErr, ReplyContext& ctx) {
+void MoQSession::fetchError(
+    const FetchError& fetchErr,
+    ReplyContext& ctx,
+    FetchPublisherImpl* fetchPublisher) {
   XLOG(DBG1) << __func__ << " sess=" << this;
   MOQ_PUBLISHER_STATS(
       publisherStatsCallback_, onFetchError, fetchErr.errorCode);
-
-  pubTracks_.erase(fetchErr.requestID);
-  SCOPE_EXIT {
-    checkForCloseOnDrain();
-  };
   auto res = ctx.writer().writeRequestError(
       ctx.writeBuf(), fetchErr, FrameType::FETCH_ERROR);
-  if (!res) {
+  if (res) {
+    ctx.flushFinal();
+  } else {
     MOQ_SESSION_ERROR("writeFetchError failed");
-    return;
   }
-  ctx.flushFinal();
+  if (fetchPublisher) {
+    // Breaks the reference cycle between the publisher and its stream
+    // publisher. Runs after the write, since it can close a draining session,
+    // and before the erase, since it retires the request ID.
+    fetchPublisher->reset(ResetStreamErrorCode::INTERNAL_ERROR);
+  }
+  pubTracks_.erase(fetchErr.requestID);
+  checkForCloseOnDrain();
 }
 
 void MoQSession::cancelLocalRequest(RequestID requestID) {
@@ -8966,7 +9015,10 @@ void MoQSession::onNewBidiStream(
 
   startDetached(
       cancellationSource_.getToken(),
-      bidiStreamDemuxer(std::move(readHandle), bh.writeHandle));
+      bidiStreamDemuxer(
+          std::move(readHandle),
+          makeBidiStreamControl(
+              bh.writeHandle, makeStreamWriter(bh.writeHandle->getID()))));
 }
 
 void MoQSession::replayBufferedUniStreams() {
@@ -9028,10 +9080,13 @@ folly::coro::movable_task<void> MoQSession::handlePreSetupUniStream(
     co_await std::move(loop);
   } else if (setupComplete_) {
     // Setup already completed while we were reading — dispatch directly
-    co_await dataStreamReadLoop(
+    // With GCC 11, a StreamData temporary inside the co_await expression
+    // corrupted its IOBuf, so the task is created first.
+    auto loop = dataStreamReadLoop(
         std::move(session),
         std::move(readHandle),
         proxygen::WebTransport::StreamData{readBuf.move(), fin});
+    co_await std::move(loop);
   } else {
     // Data stream arrived before setup - buffer it
     static constexpr size_t kMaxBufferedPreSetupUniStreams = 100;
@@ -9146,11 +9201,24 @@ std::optional<MoQSession::BidiStreamConfig> MoQSession::getBidiStreamConfig(
 
 folly::coro::movable_task<void> MoQSession::bidiStreamDemuxer(
     ReadHandleRef readHandle,
-    proxygen::WebTransport::StreamWriteHandle* writeHandle) noexcept {
+    std::shared_ptr<BidiStreamControl> control) noexcept {
   co_await folly::coro::co_safe_point;
   auto sessionToken = co_await folly::coro::co_current_cancellation_token;
+  // STOP_SENDING on cancel, or a pending read can wait until session close.
+  std::optional<folly::CancellationCallback> cancelCb;
+  cancelCb.emplace(control->getReadCancelToken(), [&readHandle, &control] {
+    readHandle.stopSending(control->readCancelCode());
+  });
+  readHandle.setStopSendingCode(toWireResetStreamErrorCode(
+      ResetStreamErrorCode::CANCELLED, negotiatedVersion_));
+  // Session close ends the stream itself, and can free the write handle.
+  auto closeStream = folly::makeGuard([&] {
+    if (!sessionToken.isCancellationRequested()) {
+      control->cancel(ResetStreamErrorCode::CANCELLED);
+    }
+  });
   auto streamToken =
-      mergeTokens(readHandle.cancelToken(), writeHandle->getCancelToken());
+      mergeTokens(readHandle.cancelToken(), control->getReadCancelToken());
   auto token = mergeTokens(sessionToken, std::move(streamToken));
   if (token.isCancellationRequested()) {
     co_return;
@@ -9203,6 +9271,9 @@ folly::coro::movable_task<void> MoQSession::bidiStreamDemuxer(
   }
 
   if (frameType.has_value() && readBuf.chainLength() > 0) {
+    // Each path below hands off the stream or closes the session.
+    closeStream.dismiss();
+    cancelCb.reset();
     // Create StreamData with the accumulated buffer
     proxygen::WebTransport::StreamData accumulatedData{readBuf.move(), fin};
     if (*frameType == FrameType::CLIENT_SETUP ||
@@ -9214,6 +9285,8 @@ folly::coro::movable_task<void> MoQSession::bidiStreamDemuxer(
         co_return;
       }
       // Process the frame as a CLIENT_SETUP
+      auto* writeHandle = control->writeHandle();
+      control.reset();
       handleClientSetup(
           std::move(readHandle), writeHandle, std::move(accumulatedData));
     } else {
@@ -9224,11 +9297,8 @@ folly::coro::movable_task<void> MoQSession::bidiStreamDemuxer(
         close(SessionCloseErrorCode::PROTOCOL_VIOLATION);
         co_return;
       }
-      writeHandle->setPriority(controlPriority());
-      auto control = makeBidiStreamControl(
-          writeHandle,
-          config->finIsCancellation,
-          makeStreamWriter(writeHandle->getID()));
+      control->writeHandle()->setPriority(controlPriority());
+      control->setFinIsCancellation(config->finIsCancellation);
       auto cb = std::make_unique<BidiRequestCallback>(
           this, control, std::move(config->onPeerTermination));
       auto* cbPtr = cb.get();
@@ -9495,7 +9565,7 @@ std::optional<std::string> MoQSession::getMoQTImplementationIfPresent(
 
 /*static*/
 std::string MoQSession::getMoQTImplementationString(uint64_t version) {
-  return fmt::format("Meta moxygen draft-{}", getDraftMajorVersion(version));
+  return fmt::format("openmoq moxygen draft-{}", getDraftMajorVersion(version));
 }
 
 uint64_t MoQSession::getMaxAuthTokenCacheSizeIfPresent(

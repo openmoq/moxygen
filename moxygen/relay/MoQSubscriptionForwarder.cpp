@@ -262,6 +262,7 @@ MoQSubscriptionForwarder::addSubscriber(
   subscriber->priority = subReq.priority;
   subscriber->groupOrder = subReq.groupOrder;
   subscriber->params = subReq.params;
+  subscriber->pinned = true;
   // If the session already has a subscriber (e.g. from a prior
   // addSubscriber(sessionId, forward) call), emplace is a no-op. Return the
   // existing in-map entry and only increment the forwarding count when a new
@@ -301,6 +302,43 @@ MoQSubscriptionForwarder::addSubscriber(SessionId sessionId, bool forward) {
   auto [it, inserted] = subscribers_.emplace(sessionId, subscriber);
   if (inserted && forward) {
     addForwardingSubscriber(*subscriber);
+  }
+  return it->second;
+}
+
+std::shared_ptr<MoQSubscriptionForwarder::Subscriber>
+MoQSubscriptionForwarder::addSubscriber(
+    SessionId sessionId,
+    bool forward,
+    std::shared_ptr<TrackConsumer> consumer,
+    bool passive) {
+  if (draining_) {
+    XLOG(ERR) << "addSubscriber called on draining track";
+    return nullptr;
+  }
+  applyFulfilledLargest();
+  auto subscriber = std::make_shared<MoQSubscriptionForwarder::Subscriber>(
+      *this,
+      SubscribeOk{
+          RequestID(0),
+          TrackAlias(0),
+          std::chrono::milliseconds(0),
+          groupOrder_,
+          largest_,
+          extensions_},
+      sessionId,
+      RequestID(0),
+      SubscribeRange{{0, 0}, kLocationMax},
+      std::move(consumer),
+      forward);
+  subscriber->passive = passive;
+  auto [it, inserted] = subscribers_.emplace(sessionId, subscriber);
+  if (inserted) {
+    if (passive) {
+      passiveCount_++;
+    } else if (forward) {
+      addForwardingSubscriber(*subscriber);
+    }
   }
   return it->second;
 }
@@ -430,7 +468,7 @@ void MoQSubscriptionForwarder::checkAndFireOnEmpty() {
     checkAndFireOnEmpty();
     return;
   }
-  if (subscribers_.empty()) {
+  if (subscribers_.size() == passiveCount_) {
     if (subgroups_.empty()) {
       if (deferOnEmptyDepth_ > 0) {
         onEmptyPending_ = true;
@@ -454,6 +492,10 @@ void MoQSubscriptionForwarder::removeSubscriberIt(
   // subscription handle that unsubscribes when it is destroyed.
   auto subscriber = std::move(subIt->second);
   subscribers_.erase(subIt);
+  // Kept in step with subscribers_ so a re-entrant removal sees true counts.
+  if (subscriber->passive) {
+    passiveCount_--;
+  }
   XLOG(DBG1) << "Resetting open subgroups for subscriber=" << subscriber.get();
   for (auto& subgroup : subscriber->subgroups) {
     subgroup.second->reset(ResetStreamErrorCode::CANCELLED);
@@ -463,9 +505,9 @@ void MoQSubscriptionForwarder::removeSubscriberIt(
     subscriber->trackConsumer->publishDone(std::move(*pubDone));
   }
 
-  if (subscriber->shouldForward) {
+  if (!subscriber->passive && subscriber->shouldForward) {
     // Checked after the callbacks, which may have removed other subscribers.
-    if (subscribers_.empty() && subgroups_.empty()) {
+    if (subscribers_.size() == passiveCount_ && subgroups_.empty()) {
       // onEmpty follows when the guard releases and stands in for
       // forwardChanged(false).
       forwardingSubscribers_--;
@@ -658,16 +700,26 @@ MoQSubscriptionForwarder::beginSubgroupImpl(
       if (it != sub->subgroups.end()) {
         it->second->reset(ResetStreamErrorCode::CANCELLED);
         sub->subgroups.erase(it);
-        anyReset = true;
+        // Passive subscribers (e.g. the relay's own top-N/cache observer chain)
+        // are not real downstream consumers: they never stop_sending, so they
+        // must not mask the "no active consumers" signal. Reset their stale
+        // subgroup but do not count them toward anyReset, otherwise a duplicate
+        // subgroup would never propagate CANCELLED back to the publisher once
+        // all real consumers have stop_sent.
+        if (!sub->passive) {
+          anyReset = true;
+        }
         if (sub->shouldRemove()) {
           removeSubscriber(
               sub->sessionId, std::nullopt, "beginSubgroup duplicate");
         }
       } else if (
-          !sub->isDraining() &&
+          !sub->passive && !sub->isDraining() &&
           !sub->tombstonedSubgroups.count(subgroupIdentifier) &&
           sub->trackConsumer && sub->range.start.group <= groupID &&
           !checkPastEnd(*sub) && sub->checkShouldForward()) {
+        // Passive subscribers can't renew interest either - only a real
+        // downstream subscriber counts as a reopen candidate.
         anyReopenCandidate = true;
       }
     });
@@ -679,6 +731,7 @@ MoQSubscriptionForwarder::beginSubgroupImpl(
       XLOG(WARN) << "beginSubgroup: duplicate group=" << groupID
                  << " subgroup=" << subgroupID
                  << " - no active consumers, returning CANCELLED";
+      refusedUpstream_ = true;
       checkAndFireOnEmpty();
       return folly::makeUnexpected(MoQPublishError(
           MoQPublishError::CANCELLED,
@@ -746,6 +799,7 @@ MoQSubscriptionForwarder::objectStream(
     bool lastInGroup) {
   OnEmptyGuard guard(this);
   updateLargest(header.group, header.id);
+  countReceivedObject(header.group);
   const AbsoluteLocation location{header.group, header.id};
   return forEachSubscriber([&](const std::shared_ptr<Subscriber>& sub) {
     if (sub->isDraining() || !checkObjectRange(*sub, location) ||
@@ -766,6 +820,7 @@ MoQSubscriptionForwarder::datagram(
     bool lastInGroup) {
   OnEmptyGuard guard(this);
   updateLargest(header.group, header.id);
+  countReceivedObject(header.group);
   const AbsoluteLocation location{header.group, header.id};
   return forEachSubscriber([&](const std::shared_ptr<Subscriber>& sub) {
     if (sub->isDraining() || !checkObjectRange(*sub, location) ||
@@ -815,8 +870,13 @@ void MoQSubscriptionForwarder::drainSubscribers(const PublishDone& pubDone) {
 }
 
 void MoQSubscriptionForwarder::addForwardingSubscriber() {
-  if (forwardingSubscribers_++ == 0 && callback_) {
-    fireForwardChanged(true);
+  if (forwardingSubscribers_++ == 0) {
+    refusedUpstream_ = false;
+    if (callback_) {
+      fireForwardChanged(true);
+    }
+  } else {
+    renewForwarding();
   }
 }
 
@@ -826,6 +886,12 @@ void MoQSubscriptionForwarder::addForwardingSubscriber(Subscriber& subscriber) {
   subscriber.awaitingResume = true;
   addForwardingSubscriber();
   subscriber.awaitingResume = !pendingResumes_.empty();
+}
+
+void MoQSubscriptionForwarder::renewForwarding() {
+  if (std::exchange(refusedUpstream_, false) && callback_) {
+    fireForwardChanged(true);
+  }
 }
 
 MoQSubscriptionForwarder::LargestPromise
@@ -1040,7 +1106,9 @@ void MoQSubscriptionForwarder::Subscriber::updateForwardState(bool newForward) {
     // The joining FETCH covers objects published while paused.
     joiningLocation = forwarder->largest();
     forwarder->addForwardingSubscriber(*this);
-  } else if (wasForwarding && !shouldForward) {
+  } else if (shouldForward) {
+    forwarder->renewForwarding();
+  } else if (wasForwarding) {
     forwarder->removeForwardingSubscriber();
   }
 }
@@ -1245,6 +1313,15 @@ void MoQSubscriptionForwarder::SubgroupForwarder::updateLargest(
     uint64_t object) {
   if (forwarder_) {
     forwarder_->updateLargest(group, object);
+    forwarder_->countReceivedObject(group);
+  }
+}
+
+void MoQSubscriptionForwarder::countReceivedObject(uint64_t groupID) {
+  totalObjectsReceived_++;
+  if (groupID != lastGroupSeen_) {
+    lastGroupSeen_ = groupID;
+    totalGroupsReceived_++;
   }
 }
 
@@ -1311,6 +1388,9 @@ MoQSubscriptionForwarder::SubgroupForwarder::cleanupOnError(
     const folly::Expected<T, MoQPublishError>& result) {
   if (result.hasError()) {
     XLOG(DBG1) << "Removing subgroup after error: " << result.error().what();
+    if (forwarder_ && result.error().code == MoQPublishError::CANCELLED) {
+      forwarder_->refusedUpstream_ = true;
+    }
     removeSubgroupAndCheckEmpty();
   }
   return result;

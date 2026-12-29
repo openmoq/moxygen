@@ -28,13 +28,10 @@ namespace moxygen {
 // disarmOnPeerTermination()).
 class BidiStreamControl {
  public:
-  // finIsCancellation: true => peer FIN also fires the peer-termination
-  // callback. False => only peer RST or STOP_SENDING.
   explicit BidiStreamControl(
       proxygen::WebTransport::StreamWriteHandle* writeHandle,
       folly::CancellationToken sessionShutdownToken,
       uint64_t negotiatedVersion,
-      bool finIsCancellation,
       std::shared_ptr<EgressAckTracker> egressTracker,
       MoQFrameWriter writer);
 
@@ -123,6 +120,12 @@ class BidiStreamControl {
   // Code the exit guard uses for STOP_SENDING (0 unless cancel() set it).
   uint32_t readCancelCode() const {
     return readCancelCode_;
+  }
+
+  // True: a peer FIN also fires the peer-termination callback. False (the
+  // default): only a peer RST or STOP_SENDING does.
+  void setFinIsCancellation(bool finIsCancellation) {
+    finIsCancellation_ = finIsCancellation;
   }
 
   bool finIsCancellation() const {

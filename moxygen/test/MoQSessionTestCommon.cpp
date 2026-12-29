@@ -19,6 +19,20 @@ const size_t kTestMaxRequestID = 2;
 const FullTrackName kTestTrackName{TrackNamespace{{"foo"}}, "bar"};
 const TrackAlias kUselessAlias(std::numeric_limits<uint32_t>::max());
 
+void resetBetweenReads(
+    proxygen::test::FakeStreamHandle& stream,
+    uint32_t code) {
+  using ReadHandle = proxygen::WebTransport::StreamReadHandle;
+  // The fake does not expose the read handle's cancellation source.
+  struct Access : ReadHandle {
+    static void cancelToken(ReadHandle& handle) {
+      (handle.*(&Access::cs_)).requestCancellation();
+    }
+  };
+  stream.deliverPeerReset(code);
+  Access::cancelToken(stream);
+}
+
 // Helper functions
 std::shared_ptr<MockFetchHandle> makeFetchOkResult(
     const Fetch& fetch,

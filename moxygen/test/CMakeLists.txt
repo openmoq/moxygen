@@ -116,6 +116,7 @@ moxygen_add_test(TARGET MoQSessionTests
     MoQSessionGroupRankTests.cpp
     MoQSessionMLogTests.cpp
     MoQSessionObjectDeliveryTests.cpp
+    MoQSessionPreSetupUniStreamTests.cpp
     MoQSessionPublishNamespaceTests.cpp
     MoQSessionPublishTests.cpp
     MoQSessionRequestUpdateTests.cpp
@@ -130,6 +131,15 @@ moxygen_add_test(TARGET MoQSessionTests
     moxygen_moq_server_base
     moxygen_relay_moq_subscription_forwarder
     testmain
+)
+
+moxygen_add_test(TARGET OpenMOQServerTests
+  PREFIX "OpenMOQServer"
+  SOURCES
+    OpenMOQServerTests.cpp
+  DEPENDS
+    moxygen_moq_server
+    moxygen_moq_webtransport_client
 )
 
 moxygen_add_test(TARGET MoQDeliveryTimerTests
