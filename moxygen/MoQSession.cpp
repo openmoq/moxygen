@@ -1449,6 +1449,78 @@ void mergeRequestUpdate(RequestUpdate& latest, const RequestUpdate& incoming) {
   }
 }
 
+// The PublishOk that keeps every subscription parameter of a draft 22+ PUBLISH.
+PublishOk unchangedPublishOk(const PublishRequest& publish) {
+  PublishOk publishOk{
+      .requestID = publish.requestID,
+      .forward = publish.forward,
+      .subscriberPriority = static_cast<uint8_t>(
+          getFirstIntParam(
+              publish.params, TrackRequestParamKey::SUBSCRIBER_PRIORITY)
+              .value_or(kDefaultPriority)),
+      .groupOrder = getGroupOrderParam(publish.params),
+      .filter = LocationFilter::none(),
+      .params = publish.params};
+  if (const auto* filter = publish.params.getFirstParam(
+          folly::to_underlying(TrackRequestParamKey::LOCATION_FILTER))) {
+    publishOk.filter = filter->asLocationFilter;
+  }
+  return publishOk;
+}
+
+// A PUBLISH starts at the Next Object, so these filters do not narrow it.
+LocationFilter normalizePublishFilter(const LocationFilter& filter) {
+  const bool selectsAll = filter == LocationFilter::nextObject() ||
+      (filter.absoluteStartLocation() == kLocationMin &&
+       filter.legacyEndGroup().value_or(kLocationMax.group) ==
+           kLocationMax.group);
+  return selectsAll ? LocationFilter::none() : filter;
+}
+
+// Moves changed parameters out of publishOk. An omitted timeout is unchanged.
+// GROUP_ORDER cannot change, because REQUEST_UPDATE does not carry it.
+std::optional<RequestUpdate> takePublishOkUpdate(
+    const PublishOk& unchanged,
+    PublishOk& publishOk,
+    uint64_t majorVersion) {
+  RequestUpdate update;
+  update.params.setMajorVersion(majorVersion);
+  bool changed = false;
+
+  if (publishOk.forward != unchanged.forward) {
+    update.forward = publishOk.forward;
+    changed = true;
+  }
+
+  if (publishOk.subscriberPriority != unchanged.subscriberPriority) {
+    update.priority = publishOk.subscriberPriority;
+    changed = true;
+  }
+
+  const auto filter = normalizePublishFilter(publishOk.filter);
+  if (filter != normalizePublishFilter(unchanged.filter)) {
+    update.filter = filter;
+    changed = true;
+  }
+
+  for (auto key :
+       {TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT,
+        TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT,
+        TrackRequestParamKey::NEW_GROUP_REQUEST}) {
+    auto value = getFirstIntParam(publishOk.params, key);
+    publishOk.params.eraseAllParamsOfType(key);
+    if (value && value != getFirstIntParam(unchanged.params, key)) {
+      update.params.insertParam(Parameter(folly::to_underlying(key), *value));
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return std::nullopt;
+  }
+  return update;
+}
+
 // Answers REQUEST_UPDATE batches in arrival order, because draft-18 responses
 // do not carry a request ID. Updates that arrive before the pending batch is
 // dispatched coalesce into it, except that an update carrying a fill is a batch
@@ -1652,13 +1724,22 @@ std::optional<std::chrono::milliseconds> requestLimit(
   return std::nullopt;
 }
 
+// `unchanged` is set on draft 22+, where PUBLISH_OK omits these parameters.
 folly::coro::movable_task<folly::Expected<PublishOk, PublishError>>
 awaitPublishReply(
     folly::coro::Future<void> replyFuture,
     std::shared_ptr<std::optional<folly::Expected<PublishOk, PublishError>>>
-        result) {
+        result,
+    std::optional<PublishOk> unchanged) {
   co_await std::move(replyFuture);
-  co_return std::move(**result);
+  auto reply = std::move(**result);
+  if (unchanged && reply.hasValue()) {
+    reply->forward = unchanged->forward;
+    reply->subscriberPriority = unchanged->subscriberPriority;
+    reply->groupOrder = unchanged->groupOrder;
+    reply->filter = unchanged->filter;
+  }
+  co_return reply;
 }
 
 } // namespace
@@ -6555,7 +6636,12 @@ class MoQSession::ReceiverSubscriptionHandle
     trackStats_ = std::move(stats);
   }
 
-  void publishOkSent() {
+  // The update precedes any other that waited for PUBLISH_OK. Its reply is
+  // dropped.
+  void publishOkSent(std::optional<RequestUpdate> update) {
+    if (update) {
+      sendRequestUpdate(std::move(*update));
+    }
     setRequestUpdateState(RequestUpdateState::READY);
   }
 
@@ -6594,59 +6680,17 @@ class MoQSession::ReceiverSubscriptionHandle
               RequestErrorCode::CANCELLED,
               "PUBLISH was not accepted"});
     }
-    // cleanup() has already failed every pending request, so nothing would
-    // fail one registered after close.
-    if (!session_ || session_->isClosed()) {
-      co_return folly::makeUnexpected(
-          RequestError{
-              requestUpdate.requestID,
-              RequestErrorCode::INTERNAL_ERROR,
-              "Session closed"});
-    }
-
-    requestUpdate.existingRequestID = subscribeOk_->requestID;
-    requestUpdate.requestID = session->getNextRequestID();
-
-    // The update's fill is named by the update's request ID, so file its
-    // receive state before the request goes out. A fill with nowhere to go is
-    // not requested.
-    if (requestUpdate.fill &&
-        !session_->registerUpdateFill(
-            subscribeOk_->requestID,
-            requestUpdate.requestID,
-            *requestUpdate.fill)) {
-      requestUpdate.fill.reset();
-    }
-
-    auto [reply, replyFuture] = LocalReply<RequestOk>::make();
-    auto result = reply.result;
-
-    // Register pending request
-    session->pendingRequests_.emplace(
-        requestUpdate.requestID,
-        PendingRequestState::makeRequestUpdate(std::move(reply)));
-
-    if (!session->requestUpdate(requestUpdate, control_)) {
-      session->pendingRequests_.erase(requestUpdate.requestID);
-      if (requestUpdate.fill) {
-        auto fillIt = session->fetches_.find(requestUpdate.requestID);
-        if (fillIt != session->fetches_.end()) {
-          fillIt->second->fillNeverOpened(session.get());
-        }
-      }
-      co_return folly::makeUnexpected(
-          RequestError{
-              requestUpdate.requestID,
-              RequestErrorCode::INTERNAL_ERROR,
-              "REQUEST_UPDATE not sent"});
+    auto sent = sendRequestUpdate(std::move(requestUpdate));
+    if (sent.hasError()) {
+      co_return folly::makeUnexpected(std::move(sent.error()));
     }
 
     // Wait for REQUEST_OK or REQUEST_ERROR response
     // unsubscribe() can reset session_ while this waits.
-    auto cancelGuard = session->cancelOnExit(requestUpdate.requestID);
-    co_await std::move(replyFuture);
+    auto cancelGuard = session->cancelOnExit(sent->requestID);
+    co_await std::move(sent->replyFuture);
     cancelGuard.dismiss();
-    co_return std::move(**result);
+    co_return std::move(**sent->result);
   }
 
   void unsubscribe(
@@ -6670,6 +6714,65 @@ class MoQSession::ReceiverSubscriptionHandle
 
  private:
   enum class RequestUpdateState { READY, REJECTED };
+
+  struct SentRequestUpdate {
+    RequestID requestID;
+    folly::coro::Future<void> replyFuture;
+    std::shared_ptr<std::optional<LocalReply<RequestOk>::Result>> result;
+  };
+
+  folly::Expected<SentRequestUpdate, RequestError> sendRequestUpdate(
+      RequestUpdate requestUpdate) {
+    auto session = session_;
+    // cleanup() has already failed every pending request, so nothing would
+    // fail one registered after close.
+    if (!session || session->isClosed()) {
+      return folly::makeUnexpected(
+          RequestError{
+              requestUpdate.requestID,
+              RequestErrorCode::INTERNAL_ERROR,
+              "Session closed"});
+    }
+
+    requestUpdate.existingRequestID = subscribeOk_->requestID;
+    requestUpdate.requestID = session->getNextRequestID();
+
+    // The update's fill is named by the update's request ID, so file its
+    // receive state before the request goes out. A fill with nowhere to go is
+    // not requested.
+    if (requestUpdate.fill &&
+        !session->registerUpdateFill(
+            subscribeOk_->requestID,
+            requestUpdate.requestID,
+            *requestUpdate.fill)) {
+      requestUpdate.fill.reset();
+    }
+
+    auto [reply, replyFuture] = LocalReply<RequestOk>::make();
+    auto result = reply.result;
+
+    // Register pending request
+    session->pendingRequests_.emplace(
+        requestUpdate.requestID,
+        PendingRequestState::makeRequestUpdate(std::move(reply)));
+
+    if (!session->requestUpdate(requestUpdate, control_)) {
+      session->pendingRequests_.erase(requestUpdate.requestID);
+      if (requestUpdate.fill) {
+        auto fillIt = session->fetches_.find(requestUpdate.requestID);
+        if (fillIt != session->fetches_.end()) {
+          fillIt->second->fillNeverOpened(session.get());
+        }
+      }
+      return folly::makeUnexpected(
+          RequestError{
+              requestUpdate.requestID,
+              RequestErrorCode::INTERNAL_ERROR,
+              "REQUEST_UPDATE not sent"});
+    }
+    return SentRequestUpdate{
+        requestUpdate.requestID, std::move(replyFuture), std::move(result)};
+  }
 
   void setRequestUpdateState(RequestUpdateState state) {
     if (!requestUpdateState_) {
@@ -6798,6 +6901,7 @@ folly::coro::movable_task<void> MoQSession::handlePublish(
   auto requestID = publish.requestID;
   auto alias = publish.trackAlias;
   auto ftn = publish.fullTrackName;
+  auto unchanged = unchangedPublishOk(publish);
   auto publisherPriority =
       getPublisherPriorityProperty(publish.extensions, publish.params);
 
@@ -6868,8 +6972,13 @@ folly::coro::movable_task<void> MoQSession::handlePublish(
         // publish request (requestID), not the republish's requestID.
         auto pubOk = *replyOk;
         pubOk.requestID = requestID;
+        std::optional<RequestUpdate> update;
+        auto majorVersion = getDraftMajorVersion(getNegotiatedVersion());
+        if (majorVersion >= 22) {
+          update = takePublishOkUpdate(unchanged, pubOk, majorVersion);
+        }
         publishOk(pubOk, *replyContext);
-        publishHandle->publishOkSent();
+        publishHandle->publishOkSent(std::move(update));
         publishResponseGuard.dismiss();
         co_return;
       }
@@ -7958,12 +8067,18 @@ Subscriber::PublishResult MoQSession::publish(
   }
 
   uint8_t subscriberPriority = 0;
-  std::optional<GroupOrder> subscriptionGroupOrder;
+  auto groupOrder = pub.groupOrder;
+  std::optional<std::chrono::milliseconds> deliveryTimeout;
+  std::optional<PublishOk> unchanged;
   if (getDraftMajorVersion(negotiatedVersion_) >= 22) {
-    subscriberPriority = static_cast<uint8_t>(
-        getFirstIntParam(pub.params, TrackRequestParamKey::SUBSCRIBER_PRIORITY)
-            .value_or(kDefaultPriority));
-    subscriptionGroupOrder = getGroupOrderParam(pub.params);
+    unchanged = unchangedPublishOk(pub);
+    subscriberPriority = unchanged->subscriberPriority;
+    groupOrder = unchanged->groupOrder.value_or(pub.groupOrder);
+    auto timeoutValue =
+        getDeliveryTimeoutIfPresent(pub.params, negotiatedVersion_);
+    if (timeoutValue && *timeoutValue > 0) {
+      deliveryTimeout = std::chrono::milliseconds(*timeoutValue);
+    }
   }
 
   auto trackPublisher = makeTrackPublisher(
@@ -7971,8 +8086,9 @@ Subscriber::PublishResult MoQSession::publish(
       pub.requestID,
       pub.trackAlias,
       subscriberPriority,
-      subscriptionGroupOrder.value_or(pub.groupOrder),
-      pub.forward);
+      groupOrder,
+      pub.forward,
+      deliveryTimeout);
 
   // Record the publisher's advertised delivery timeout as the publisher source.
   trackPublisher->publishSent(pub);
@@ -8002,7 +8118,8 @@ Subscriber::PublishResult MoQSession::publish(
   // the reply, gates whether the consumer accepts writes.
   return Subscriber::PublishConsumerAndReplyTask{
       std::static_pointer_cast<TrackConsumer>(trackPublisher),
-      awaitPublishReply(std::move(replyFuture), std::move(result)),
+      awaitPublishReply(
+          std::move(replyFuture), std::move(result), std::move(unchanged)),
       /*consumerReady=*/true};
 }
 

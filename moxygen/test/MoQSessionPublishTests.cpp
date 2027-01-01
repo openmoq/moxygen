@@ -65,7 +65,7 @@ CO_TEST_P_X(MoQSessionTest, FailedPublishWriteDoesNotReachPeer) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
-CO_TEST_P_X(Draft22Test, PublishOkDoesNotOverrideInitialForwardState) {
+CO_TEST_P_X(Draft22Test, PublishOkResumesPausedPublish) {
   co_await setupMoQSessionForPublish(initialMaxRequestID_);
 
   PublishRequest publish;
@@ -75,18 +75,91 @@ CO_TEST_P_X(Draft22Test, PublishOkDoesNotOverrideInitialForwardState) {
 
   EXPECT_CALL(*serverSubscriber, publish(_, _))
       .WillOnce([](const PublishRequest& actual, auto) {
-        return makePublishOkResult(actual);
+        auto accepted = makePublishOkResult(actual);
+        auto consumer =
+            std::static_pointer_cast<MockTrackConsumer>(accepted->consumer);
+        EXPECT_CALL(*consumer, beginSubgroup(0, 0, 0, _))
+            .WillRepeatedly(testing::Return(
+                std::make_shared<testing::NiceMock<MockSubgroupConsumer>>()));
+        return accepted;
       });
 
-  auto result =
-      clientSession_->publish(std::move(publish), makePublishHandle());
+  auto handle = makePublishHandle();
+  folly::coro::Baton updated;
+  EXPECT_CALL(*handle, requestUpdateCalled)
+      .WillOnce([&](const RequestUpdate& update) {
+        EXPECT_EQ(update.forward, true);
+        EXPECT_FALSE(update.priority.has_value());
+        EXPECT_FALSE(update.filter.has_value());
+        updated.post();
+      });
+  EXPECT_CALL(*handle, requestUpdateResult)
+      .WillOnce(testing::Return(RequestOk{}));
+
+  auto result = clientSession_->publish(std::move(publish), handle);
   CO_ASSERT_TRUE(result.hasValue());
   auto initiated = std::move(result.value());
+  EXPECT_TRUE(initiated.consumer->beginSubgroup(0, 0, 0).hasError());
   const auto reply = co_await std::move(initiated.reply);
   CO_ASSERT_TRUE(reply.hasValue());
 
-  const auto subgroup = initiated.consumer->beginSubgroup(0, 0, 0);
-  EXPECT_TRUE(subgroup.hasError());
+  co_await updated;
+  co_await rescheduleN(5);
+  EXPECT_TRUE(initiated.consumer->beginSubgroup(0, 0, 0).hasValue());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// Default PublishOk values replace the priority and filter of the PUBLISH. The
+// PublishOk omits the delivery timeout, so that is unchanged.
+CO_TEST_P_X(Draft22Test, PublishOkDefaultsReplacePublishParameters) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "reset-by-publish-ok"};
+  publish.forward = true;
+  publish.params.setMajorVersion(22);
+  for (const auto& param :
+       {Parameter(
+            folly::to_underlying(TrackRequestParamKey::SUBSCRIBER_PRIORITY),
+            uint64_t(64)),
+        Parameter(
+            folly::to_underlying(TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT),
+            uint64_t(3000)),
+        Parameter(
+            folly::to_underlying(TrackRequestParamKey::LOCATION_FILTER),
+            LocationFilter::range(AbsoluteLocation{5, 2}, uint64_t(9)))}) {
+    CO_ASSERT_TRUE(publish.params.insertParam(param).hasValue());
+  }
+
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([](const PublishRequest& actual, auto) {
+        return makePublishOkResult(actual);
+      });
+
+  auto handle = makePublishHandle();
+  folly::coro::Baton updated;
+  EXPECT_CALL(*handle, requestUpdateCalled)
+      .WillOnce([&](const RequestUpdate& update) {
+        EXPECT_FALSE(update.forward.has_value());
+        EXPECT_EQ(update.priority, kDefaultPriority);
+        EXPECT_EQ(update.filter, LocationFilter::none());
+        EXPECT_FALSE(
+            getFirstIntParam(
+                update.params, TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT)
+                .has_value());
+        updated.post();
+      });
+  EXPECT_CALL(*handle, requestUpdateResult)
+      .WillOnce(testing::Return(RequestOk{}));
+
+  auto result = clientSession_->publish(std::move(publish), handle);
+  CO_ASSERT_TRUE(result.hasValue());
+  const auto reply = co_await std::move(result->reply);
+  CO_ASSERT_TRUE(reply.hasValue());
+  co_await updated;
+  co_await rescheduleN(5);
+  EXPECT_FALSE(serverSession_->isClosed());
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
@@ -148,6 +221,328 @@ CO_TEST_P_X(MoQSessionTest, PublishOkPauseStopsStreamsAfterReply) {
   auto paused = initiated.consumer->beginSubgroup(1, 0, 0);
   CO_ASSERT_TRUE(paused.hasError());
   EXPECT_EQ(paused.error().code, MoQPublishError::API_ERROR);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The application's forward=false pauses the publisher on every draft. Draft 22
+// moved FORWARD from PUBLISH_OK to a REQUEST_UPDATE that follows it.
+CO_TEST_P_X(MoQSessionTest, PublishOkForwardFalsePausesPublisher) {
+  const bool sendsUpdate =
+      getDraftMajorVersion(getServerSelectedVersion()) >= 22;
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "paused-by-publish-ok"};
+  publish.forward = true;
+
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([](const PublishRequest& actual, auto) {
+        auto accepted = makePublishOkResult(actual);
+        accepted->reply =
+            folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
+                PublishOk{.requestID = actual.requestID, .forward = false});
+        return accepted;
+      });
+
+  auto handle = makePublishHandle();
+  folly::coro::Baton updated;
+  EXPECT_CALL(*handle, requestUpdateCalled)
+      .Times(sendsUpdate ? 1 : 0)
+      .WillRepeatedly([&](const RequestUpdate& update) {
+        EXPECT_EQ(update.forward, false);
+        updated.post();
+      });
+  EXPECT_CALL(*handle, requestUpdateResult)
+      .Times(sendsUpdate ? 1 : 0)
+      .WillRepeatedly(testing::Return(RequestOk{}));
+  EXPECT_CALL(*clientPublisherStatsCallback_, onRequestUpdate())
+      .Times(sendsUpdate ? 1 : 0);
+
+  auto result = clientSession_->publish(std::move(publish), handle);
+  CO_ASSERT_TRUE(result.hasValue());
+  auto initiated = std::move(result.value());
+  const auto reply = co_await std::move(initiated.reply);
+  CO_ASSERT_TRUE(reply.hasValue());
+  EXPECT_EQ(reply->forward, sendsUpdate);
+
+  if (sendsUpdate) {
+    co_await updated;
+  }
+  co_await rescheduleN(5);
+  auto paused = initiated.consumer->beginSubgroup(0, 0, 0);
+  CO_ASSERT_TRUE(paused.hasError());
+  EXPECT_EQ(paused.error().code, MoQPublishError::API_ERROR);
+  EXPECT_FALSE(clientSession_->isClosed());
+  EXPECT_FALSE(serverSession_->isClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The publisher rejects the update, which ends the subscription.
+CO_TEST_P_X(Draft22Test, PublishOkUpdateRejectedEndsSubscription) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "rejects-update"};
+  publish.forward = true;
+
+  folly::coro::Baton done;
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([&](const PublishRequest& actual, auto) {
+        auto accepted = makePublishOkResult(actual, /*expectDone=*/false);
+        auto consumer =
+            std::static_pointer_cast<MockTrackConsumer>(accepted->consumer);
+        EXPECT_CALL(*consumer, publishDone(_))
+            .WillOnce([&](const PublishDone& publishDone) {
+              EXPECT_EQ(
+                  publishDone.statusCode, PublishDoneStatusCode::UPDATE_FAILED);
+              done.post();
+              return folly::unit;
+            });
+        accepted->reply =
+            folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
+                PublishOk{.requestID = actual.requestID, .forward = false});
+        return accepted;
+      });
+
+  auto handle = makePublishHandle();
+  EXPECT_CALL(*handle, requestUpdateResult)
+      .WillOnce(
+          testing::Return(
+              folly::makeUnexpected(
+                  RequestError{
+                      RequestID(0), RequestErrorCode::NOT_SUPPORTED, "no"})));
+  auto result = clientSession_->publish(std::move(publish), handle);
+  CO_ASSERT_TRUE(result.hasValue());
+  EXPECT_TRUE((co_await std::move(result->reply)).hasValue());
+  co_await done;
+  EXPECT_FALSE(clientSession_->isClosed());
+  EXPECT_FALSE(serverSession_->isClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(Draft22Test, UnsubscribeBeforePublishOkSendsNoUpdate) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  EXPECT_CALL(*clientPublisherStatsCallback_, onRequestUpdate()).Times(0);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "unsubscribed-early"};
+  publish.forward = true;
+
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([](const PublishRequest& actual, auto publishHandle) {
+        auto accepted = makePublishOkResult(actual, /*expectDone=*/false);
+        accepted->reply = folly::coro::co_invoke(
+            [publishHandle, requestID = actual.requestID]()
+                -> folly::coro::movable_task<
+                    folly::Expected<PublishOk, PublishError>> {
+              publishHandle->unsubscribe();
+              co_return PublishOk{.requestID = requestID, .forward = false};
+            });
+        return accepted;
+      });
+
+  auto result =
+      clientSession_->publish(std::move(publish), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  co_await folly::coro::co_awaitTry(std::move(result->reply));
+  co_await rescheduleN(5);
+  EXPECT_FALSE(clientSession_->isClosed());
+  EXPECT_FALSE(serverSession_->isClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// Draft 22+ sends the other subscription parameters of a PublishOk in the same
+// REQUEST_UPDATE as FORWARD.
+CO_TEST_P_X(Draft22Test, PublishOkSubscriptionParametersSentInOneUpdate) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  const auto filter = LocationFilter::range(AbsoluteLocation{5, 2}, 9);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "updated-by-publish-ok"};
+  publish.forward = true;
+
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([&](const PublishRequest& actual, auto) {
+        PublishOk ok{
+            .requestID = actual.requestID,
+            .forward = false,
+            .subscriberPriority = 64,
+            .filter = filter};
+        for (auto [key, value] :
+             {std::pair{TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT, 3000},
+              std::pair{TrackRequestParamKey::NEW_GROUP_REQUEST, 7}}) {
+          EXPECT_TRUE(ok.params
+                          .insertParam(Parameter(
+                              folly::to_underlying(key), uint64_t(value)))
+                          .hasValue());
+        }
+        auto accepted = makePublishOkResult(actual);
+        accepted->reply =
+            folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
+                std::move(ok));
+        return accepted;
+      });
+
+  auto handle = makePublishHandle();
+  folly::coro::Baton updated;
+  EXPECT_CALL(*handle, requestUpdateCalled)
+      .WillOnce([&](const RequestUpdate& update) {
+        EXPECT_EQ(update.forward, false);
+        EXPECT_EQ(update.priority, 64);
+        EXPECT_EQ(update.filter, filter);
+        EXPECT_EQ(
+            getFirstIntParam(
+                update.params, TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT),
+            3000);
+        EXPECT_EQ(
+            getFirstIntParam(
+                update.params, TrackRequestParamKey::NEW_GROUP_REQUEST),
+            7);
+        updated.post();
+      });
+  EXPECT_CALL(*handle, requestUpdateResult)
+      .WillOnce(testing::Return(RequestOk{}));
+
+  auto result = clientSession_->publish(std::move(publish), handle);
+  CO_ASSERT_TRUE(result.hasValue());
+  const auto reply = co_await std::move(result->reply);
+  CO_ASSERT_TRUE(reply.hasValue());
+  co_await updated;
+  co_await rescheduleN(5);
+  EXPECT_FALSE(clientSession_->isClosed());
+  EXPECT_FALSE(serverSession_->isClosed());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// PublishOk values that match the PUBLISH do not need a REQUEST_UPDATE. A
+// filter that selects the whole track matches a PUBLISH without a filter.
+CO_TEST_P_X(Draft22Test, PublishOkMatchingPublishSendsNoUpdate) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+  EXPECT_CALL(*clientPublisherStatsCallback_, onRequestUpdate()).Times(0);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "matching-publish-ok"};
+  publish.forward = false;
+  publish.params.setMajorVersion(22);
+  for (auto [key, value] :
+       {std::pair{TrackRequestParamKey::SUBSCRIBER_PRIORITY, 64},
+        std::pair{TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT, 3000},
+        std::pair{TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT, 2000}}) {
+    CO_ASSERT_TRUE(
+        publish.params
+            .insertParam(Parameter(folly::to_underlying(key), uint64_t(value)))
+            .hasValue());
+  }
+
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([](const PublishRequest& actual, auto) {
+        PublishOk ok{
+            .requestID = actual.requestID,
+            .forward = false,
+            .subscriberPriority = 64,
+            .filter =
+                LocationFilter::range(kLocationMin, {kLocationMax.group, 0})};
+        // PUBLISH_OK params accept a subgroup timeout on drafts 18 to 21 only.
+        ok.params.setMajorVersion(18);
+        for (auto [key, value] :
+             {std::pair{TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT, 3000},
+              std::pair{
+                  TrackRequestParamKey::SUBGROUP_DELIVERY_TIMEOUT, 2000}}) {
+          EXPECT_TRUE(ok.params
+                          .insertParam(Parameter(
+                              folly::to_underlying(key), uint64_t(value)))
+                          .hasValue());
+        }
+        auto accepted = makePublishOkResult(actual);
+        accepted->reply =
+            folly::coro::makeTask<folly::Expected<PublishOk, PublishError>>(
+                std::move(ok));
+        return accepted;
+      });
+
+  auto result =
+      clientSession_->publish(std::move(publish), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  const auto reply = co_await std::move(result->reply);
+  CO_ASSERT_TRUE(reply.hasValue());
+  co_await rescheduleN(5);
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+// The application resumes the track while PUBLISH_OK is pending. The resume
+// follows the pause, so the track ends up forwarding.
+CO_TEST_P_X(Draft22Test, PublishOkPausePrecedesWaitingUpdate) {
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "resumed-track"};
+  publish.forward = true;
+
+  std::shared_ptr<SubscriptionHandle> publishHandle;
+  folly::coro::Baton publishReceived;
+  folly::coro::Baton allowPublishOk;
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([&](const PublishRequest& actual, auto handle) {
+        publishHandle = std::move(handle);
+        auto accepted = makePublishOkResult(actual);
+        auto consumer =
+            std::static_pointer_cast<MockTrackConsumer>(accepted->consumer);
+        EXPECT_CALL(*consumer, beginSubgroup(0, 0, 0, _))
+            .WillRepeatedly(testing::Return(
+                std::make_shared<testing::NiceMock<MockSubgroupConsumer>>()));
+        accepted->reply = folly::coro::co_invoke(
+            [&, requestID = actual.requestID]()
+                -> folly::coro::movable_task<
+                    folly::Expected<PublishOk, PublishError>> {
+              co_await allowPublishOk;
+              co_return PublishOk{.requestID = requestID, .forward = false};
+            });
+        publishReceived.post();
+        return accepted;
+      });
+
+  // The two updates can be coalesced into one call.
+  std::optional<bool> lastForward;
+  auto handle = makePublishHandle();
+  EXPECT_CALL(*handle, requestUpdateCalled)
+      .WillRepeatedly(
+          [&](const RequestUpdate& update) { lastForward = update.forward; });
+  EXPECT_CALL(*handle, requestUpdateResult).WillRepeatedly([] {
+    return RequestOk{};
+  });
+  EXPECT_CALL(*clientPublisherStatsCallback_, onRequestUpdate()).Times(2);
+
+  auto result = clientSession_->publish(std::move(publish), handle);
+  CO_ASSERT_TRUE(result.hasValue());
+  auto initiated = std::move(result.value());
+  co_await publishReceived;
+
+  folly::coro::Baton updateDone;
+  folly::coro::co_withExecutor(
+      MoQExecutor_.get(),
+      folly::coro::co_invoke([&]() -> folly::coro::movable_task<void> {
+        RequestUpdate update;
+        update.forward = true;
+        auto updateResult =
+            co_await publishHandle->requestUpdate(std::move(update));
+        EXPECT_TRUE(updateResult.hasValue());
+        updateDone.post();
+      }))
+      .start();
+  co_await rescheduleN(2);
+
+  allowPublishOk.post();
+  const auto reply = co_await std::move(initiated.reply);
+  CO_ASSERT_TRUE(reply.hasValue());
+  co_await updateDone;
+  EXPECT_EQ(lastForward, true);
+  EXPECT_TRUE(initiated.consumer->beginSubgroup(0, 0, 0).hasValue());
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
@@ -348,7 +743,51 @@ CO_TEST_P_X(Draft22Test, PublishCarriesInitialSubscriptionParameters) {
     co_return;
   }
   auto reply = co_await std::move(result->reply);
-  EXPECT_TRUE(reply.hasValue());
+  CO_ASSERT_TRUE(reply.hasValue());
+  // PUBLISH_OK does not carry these, so the reply repeats the PUBLISH.
+  EXPECT_FALSE(reply->forward);
+  EXPECT_EQ(reply->subscriberPriority, 64);
+  EXPECT_EQ(reply->groupOrder, GroupOrder::NewestFirst);
+  EXPECT_EQ(
+      reply->filter,
+      LocationFilter::range(AbsoluteLocation{5, 2}, uint64_t(9)));
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
+CO_TEST_P_X(Draft22Test, PublishAppliesItsDeliveryTimeoutParameter) {
+  auto* recordingExec = dynamic_cast<RecordingMoQExecutor*>(MoQExecutor_.get());
+  CO_ASSERT_TRUE(recordingExec != nullptr);
+  co_await setupMoQSessionForPublish(initialMaxRequestID_);
+
+  PublishRequest publish;
+  publish.fullTrackName =
+      FullTrackName{TrackNamespace{{"test"}}, "publish-timeout"};
+  publish.forward = true;
+  publish.params.setMajorVersion(22);
+  CO_ASSERT_TRUE(
+      publish.params
+          .insertParam(Parameter(
+              folly::to_underlying(
+                  TrackRequestParamKey::OBJECT_DELIVERY_TIMEOUT),
+              uint64_t(5000)))
+          .hasValue());
+
+  EXPECT_CALL(*serverSubscriber, publish(_, _))
+      .WillOnce([](const PublishRequest& actual, auto) {
+        return makePublishOkResult(actual);
+      });
+  auto result =
+      clientSession_->publish(std::move(publish), makePublishHandle());
+  CO_ASSERT_TRUE(result.hasValue());
+  auto consumer = result->consumer;
+  EXPECT_TRUE((co_await std::move(result->reply)).hasValue());
+
+  auto subgroup = consumer->beginSubgroup(0, 0, 0);
+  CO_ASSERT_TRUE(subgroup.hasValue());
+  clientWt_->writeHandles.rbegin()->second->setImmediateDelivery(false);
+  recordingExec->scheduledTimeouts.clear();
+  EXPECT_TRUE((*subgroup)->object(0, moxygen::test::makeBuf(10)).hasValue());
+  EXPECT_FALSE(recordingExec->scheduledTimeouts.empty());
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
@@ -1701,11 +2140,15 @@ CO_TEST_P_X(
                 std::move(ok))};
       });
 
-  auto result = clientSession_->publish(std::move(pub), makePublishHandle());
+  // Draft 22+ sends the subscriber timeout in a REQUEST_UPDATE.
+  auto handle = makePublishHandle();
+  ON_CALL(*handle, requestUpdateResult)
+      .WillByDefault(testing::Return(RequestOk{}));
+  auto result = clientSession_->publish(std::move(pub), handle);
   EXPECT_TRUE(result.hasValue());
   auto consumer = result.value().consumer;
   EXPECT_TRUE((co_await std::move(result.value().reply)).hasValue());
-  co_await rescheduleN(5); // let PUBLISH_OK (subscriber timeout) be applied
+  co_await rescheduleN(5); // let the subscriber timeout be applied
 
   auto sgp = consumer->beginSubgroup(0, 0, 0).value();
   clientWt_->writeHandles.rbegin()->second->setImmediateDelivery(false);
