@@ -18,6 +18,15 @@ moxygen_add_test(TARGET PicoWebTransportBaseTests
     testmain
 )
 
+moxygen_add_test(TARGET PicoQuicExecutorTests
+  PREFIX "PicoQuicExecutor"
+  SOURCES
+    PicoQuicExecutorTest.cpp
+  DEPENDS
+    openmoq_pico_server_transport
+    testmain
+)
+
 moxygen_add_test(TARGET MoQPicoQuicShardedServerTests
   PREFIX "MoQPicoQuicShardedServer"
   SOURCES
